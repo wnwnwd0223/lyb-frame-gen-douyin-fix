@@ -8,7 +8,10 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $src  = Join-Path $root "src\main.cpp"
 $mod  = Join-Path $root "module"
 $outSo = Join-Path $mod "zygisk\arm64-v8a.so"
-$outZip = Join-Path $root "LYBFGDouyinGuard_lybfg_douyin_fix_v1.0.0.zip"
+$propText = Get-Content (Join-Path $mod "module.prop") -Raw
+$verMatch = [regex]::Match($propText, '(?m)^version=(.+)$')
+$ver = if ($verMatch.Success) { $verMatch.Groups[1].Value.Trim() } else { "v1.1.0-beta.1" }
+$outZip = Join-Path $root "LYBFGVideoGuard_lybfg_douyin_fix_$ver.zip"
 
 New-Item -ItemType Directory -Force -Path (Join-Path $mod "zygisk") | Out-Null
 

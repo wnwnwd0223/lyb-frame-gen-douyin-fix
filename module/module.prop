@@ -1,6 +1,6 @@
 id=lybfg_douyin_fix
-name=LYB FG Douyin Guard
-version=v1.0.0
-versionCode=100
+name=LYB FG Video Guard
+version=v1.2.0
+versionCode=130
 author=antigravity
-description=Prevents double framegen / double OSD layering on Douyin by routing offscreen SurfaceTexture EGLSurfaces around lybfghook. Toggle off: touch /data/local/tmp/lybfg_fix.off
+description=Prevents double framegen, split-screen stalls, and danmaku interference on Douyin & Bilibili, plus HW MediaCodec & SW ByteVC2 bridges for Douyin Live. Toggle off: touch /data/local/tmp/lybfg_fix.off, lybfg_live.off, or lybfg_sw.off

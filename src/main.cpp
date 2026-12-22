@@ -18,6 +18,9 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+#include "live_bridge.h"
+#include "sw_bridge.h"
+
 // Minimal EGL types
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
@@ -66,8 +69,25 @@ struct module_abi {
     void (*postServerSpecialize)(void *impl, const void *args);
 };
 
+enum TargetApp {
+    APP_NONE = 0,
+    APP_DOUYIN = 1,
+    APP_BILI_MAIN = 2,
+    APP_BILI_IJK = 3,
+};
+
 static JNIEnv *g_env = nullptr;
-static bool g_is_douyin = false;
+static TargetApp g_target_app = APP_NONE;
+
+static inline bool is_bili_app() {
+    return g_target_app == APP_BILI_MAIN || g_target_app == APP_BILI_IJK;
+}
+
+static inline bool is_bili_bypass_caller(const char *caller) {
+    if (!caller) return false;
+    // Bilibili Chronos OpenGL danmaku engine (185fps translucent SurfaceView)
+    return strcmp(caller, "libchronos.so") == 0;
+}
 
 // Function pointer typedefs
 using FnCreateWindowSurface = EGLSurface (*)(EGLDisplay, EGLConfig, void *, const EGLint *);
@@ -102,7 +122,11 @@ struct SurfRecord {
     int usage;
     bool is_composer;
     bool bypass_lyb;
+    bool dyn_conflict_logged;
+    int last_qw;
+    int last_qh;
     uint64_t swap_cnt;
+    uint64_t last_swap_ms;
     uint64_t create_seq;
 };
 
@@ -111,7 +135,17 @@ static SurfRecord g_surfs[MAX_SURFS];
 static pthread_mutex_t g_surf_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_create_seq = 0;
 static EGLSurface g_latest_composer_surf = EGL_NO_SURFACE;
+static EGLSurface g_active_fg_surf = EGL_NO_SURFACE;
+static uint64_t g_active_fg_ms = 0;
+static int64_t g_active_fg_area = 0;
+static int g_active_fg_fmt = 0;
 static thread_local int t_in_lyb_swap = 0;
+
+static uint64_t now_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static int read_mode() {
     struct stat st;
@@ -181,9 +215,14 @@ static SurfRecord *alloc_surf_locked(EGLSurface s) {
 
 static EGLSurface route_create_window_surface(EGLDisplay dpy, EGLConfig cfg, void *win, const EGLint *attribs) {
     void *ret_addr = __builtin_return_address(0);
+    const char *caller = caller_so_name(ret_addr);
     int mode = read_mode();
     if (mode < 0 || !g_orig_create || !g_lyb_create) {
         return g_lyb_create ? g_lyb_create(dpy, cfg, win, attribs) : g_orig_create(dpy, cfg, win, attribs);
+    }
+
+    if (g_target_app == APP_DOUYIN && win) {
+        sw_bridge::detach_by_win(win);
     }
 
     int w = -1, h = -1, dw = -1, dh = -1, fmt = -1, usage = 0;
@@ -196,9 +235,10 @@ static EGLSurface route_create_window_surface(EGLDisplay dpy, EGLConfig cfg, voi
 
     bool is_composer = (usage & GRALLOC_USAGE_HW_COMPOSER) != 0;
     bool is_small = (w > 0 && w < 320) || (h > 0 && h < 320);
+    bool is_danmaku = is_bili_app() && is_bili_bypass_caller(caller);
     bool bypass = false;
     if (mode >= 1) {
-        if (!is_composer || is_small) {
+        if (!is_composer || is_small || is_danmaku) {
             bypass = true;
         }
     }
@@ -224,32 +264,46 @@ static EGLSurface route_create_window_surface(EGLDisplay dpy, EGLConfig cfg, voi
         rec->bypass_lyb = bypass;
         rec->swap_cnt = 0;
         rec->create_seq = ++g_create_seq;
-        if (is_composer && !is_small) {
+        if (is_composer && !is_small && !is_danmaku) {
             g_latest_composer_surf = surf;
         }
         pthread_mutex_unlock(&g_surf_lock);
     }
 
-    LOGI("CREATE surf=%p win=%p %dx%d(def %dx%d) fmt=%d usage=0x%x composer=%d bypass=%d mode=%d caller=%s",
-         surf, win, w, h, dw, dh, fmt, usage, is_composer ? 1 : 0, bypass ? 1 : 0, mode, caller_so_name(ret_addr));
+    LOGI("CREATE app=%d surf=%p win=%p %dx%d(def %dx%d) fmt=%d usage=0x%x composer=%d danmaku=%d bypass=%d mode=%d caller=%s",
+         (int)g_target_app, surf, win, w, h, dw, dh, fmt, usage,
+         is_composer ? 1 : 0, is_danmaku ? 1 : 0, bypass ? 1 : 0, mode, caller);
     return surf;
 }
 
 static EGLBoolean route_destroy_surface(EGLDisplay dpy, EGLSurface surf) {
+    void *ret_addr = __builtin_return_address(0);
     bool bypass = false;
+    bool known = false;
     pthread_mutex_lock(&g_surf_lock);
     SurfRecord *rec = find_surf_locked(surf);
     if (rec) {
+        known = true;
         bypass = rec->bypass_lyb;
-        LOGI("DESTROY surf=%p %dx%d composer=%d bypass=%d swaps=%llu",
-             surf, rec->w, rec->h, rec->is_composer ? 1 : 0, bypass ? 1 : 0,
+        LOGI("DESTROY app=%d surf=%p %dx%d composer=%d bypass=%d swaps=%llu",
+             (int)g_target_app, surf, rec->w, rec->h, rec->is_composer ? 1 : 0, bypass ? 1 : 0,
              (unsigned long long)rec->swap_cnt);
         rec->used = false;
         if (g_latest_composer_surf == surf) {
             g_latest_composer_surf = EGL_NO_SURFACE;
         }
+        if (g_active_fg_surf == surf) {
+            g_active_fg_surf = EGL_NO_SURFACE;
+            g_active_fg_ms = 0;
+            g_active_fg_area = 0;
+            g_active_fg_fmt = 0;
+        }
     }
     pthread_mutex_unlock(&g_surf_lock);
+
+    if (!known && is_bili_app() && read_mode() >= 1 && is_bili_bypass_caller(caller_so_name(ret_addr))) {
+        bypass = true;
+    }
 
     if (bypass && g_orig_destroy) {
         return g_orig_destroy(dpy, surf);
@@ -258,13 +312,24 @@ static EGLBoolean route_destroy_surface(EGLDisplay dpy, EGLSurface surf) {
 }
 
 static EGLBoolean route_make_current(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+    void *ret_addr = __builtin_return_address(0);
     int mode = read_mode();
-    if (mode >= 1 && draw != EGL_NO_SURFACE) {
+    if (mode >= 1) {
         bool bypass = false;
-        pthread_mutex_lock(&g_surf_lock);
-        SurfRecord *rec = find_surf_locked(draw);
-        if (rec) bypass = rec->bypass_lyb;
-        pthread_mutex_unlock(&g_surf_lock);
+        bool known = false;
+        if (draw != EGL_NO_SURFACE) {
+            pthread_mutex_lock(&g_surf_lock);
+            SurfRecord *rec = find_surf_locked(draw);
+            if (rec) {
+                known = true;
+                bypass = rec->bypass_lyb;
+            }
+            pthread_mutex_unlock(&g_surf_lock);
+        }
+        if ((!known || draw == EGL_NO_SURFACE) && is_bili_app() &&
+            is_bili_bypass_caller(caller_so_name(ret_addr))) {
+            bypass = true;
+        }
         if (bypass && g_orig_make_current) {
             return g_orig_make_current(dpy, draw, read, ctx);
         }
@@ -289,8 +354,10 @@ static EGLBoolean route_swap_buffers(EGLDisplay dpy, EGLSurface surf) {
     bool bypass = false;
     bool known = false;
     bool is_composer = true;
+    bool dyn_conflict_just_logged = false;
     uint64_t cnt = 0;
     int rw = -1, rh = -1;
+    uint64_t tnow = now_ms();
 
     pthread_mutex_lock(&g_surf_lock);
     SurfRecord *rec = find_surf_locked(surf);
@@ -299,13 +366,76 @@ static EGLBoolean route_swap_buffers(EGLDisplay dpy, EGLSurface surf) {
         bypass = rec->bypass_lyb;
         is_composer = rec->is_composer;
         cnt = ++rec->swap_cnt;
+        rec->last_swap_ms = tnow;
         rw = rec->w;
         rh = rec->h;
         if (mode == 2 && is_composer && g_latest_composer_surf != EGL_NO_SURFACE && surf != g_latest_composer_surf) {
             bypass = true;
         }
+        // Single Active FrameGen Guard: lybfghook is single-channel; feeding two active surfaces
+        // simultaneously causes ~75ms alternating stalls and corrupted optical flow.
+        if (mode >= 1 && !bypass) {
+            int64_t ew = (rec->last_qw > 0) ? rec->last_qw : (rec->def_w > 0 ? rec->def_w : (rec->w > 0 ? rec->w : 0));
+            int64_t eh = (rec->last_qh > 0) ? rec->last_qh : (rec->def_h > 0 ? rec->def_h : (rec->h > 0 ? rec->h : 0));
+            int64_t area = ew * eh;
+            bool cur_is_sub_fmt = (g_target_app == APP_DOUYIN && rec->fmt == 4);
+            bool active_is_sub_fmt = (g_target_app == APP_DOUYIN && g_active_fg_fmt == 4);
+            if (g_active_fg_surf == EGL_NO_SURFACE || g_active_fg_surf == surf) {
+                g_active_fg_surf = surf;
+                g_active_fg_ms = tnow;
+                if (area > 0) g_active_fg_area = area;
+                g_active_fg_fmt = rec->fmt;
+            } else if (tnow > g_active_fg_ms + 350ULL) {
+                // Previous active video stopped updating -> hand off seamlessly to new room/video
+                g_active_fg_surf = surf;
+                g_active_fg_ms = tnow;
+                g_active_fg_area = area;
+                g_active_fg_fmt = rec->fmt;
+            } else if (active_is_sub_fmt && !cur_is_sub_fmt) {
+                // Primary RGBX/RGBA stream reclaims slot from a secondary RGB_565 (fmt=4) sub-window
+                g_active_fg_surf = surf;
+                g_active_fg_ms = tnow;
+                g_active_fg_area = area;
+                g_active_fg_fmt = rec->fmt;
+            } else if (!cur_is_sub_fmt && area > 0 && g_active_fg_area > 0 && area * 10 > g_active_fg_area * 12) {
+                // Clearly larger primary surface takes over from a smaller secondary surface
+                g_active_fg_surf = surf;
+                g_active_fg_ms = tnow;
+                g_active_fg_area = area;
+                g_active_fg_fmt = rec->fmt;
+            } else {
+                // Secondary concurrent surface -> dynamically bypass lybfghook
+                bypass = true;
+                if (!rec->dyn_conflict_logged) {
+                    rec->dyn_conflict_logged = true;
+                    dyn_conflict_just_logged = true;
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&g_surf_lock);
+
+    if (dyn_conflict_just_logged) {
+        LOGI("SWAP_CONFLICT_BYPASS app=%d surf=%p (%dx%d) yielded to active=%p caller=%s",
+             (int)g_target_app, surf, rw, rh, g_active_fg_surf, caller_so_name(ret_addr));
+    }
+
+    // Fallback for surfaces created before hijack completed (e.g. libchronos.so danmaku)
+    if (!known && mode >= 1 && is_bili_app()) {
+        const char *caller = caller_so_name(ret_addr);
+        if (is_bili_bypass_caller(caller)) {
+            bypass = true;
+            pthread_mutex_lock(&g_surf_lock);
+            SurfRecord *new_rec = alloc_surf_locked(surf);
+            new_rec->is_composer = true;
+            new_rec->bypass_lyb = true;
+            new_rec->swap_cnt = 1;
+            new_rec->create_seq = ++g_create_seq;
+            cnt = 1;
+            pthread_mutex_unlock(&g_surf_lock);
+            LOGI("SWAP_LATE_BYPASS app=%d surf=%p caller=%s", (int)g_target_app, surf, caller);
+        }
+    }
 
     if (mode < 0) {
         bypass = false;
@@ -316,12 +446,21 @@ static EGLBoolean route_swap_buffers(EGLDisplay dpy, EGLSurface surf) {
         if (g_egl_query_surface) {
             g_egl_query_surface(dpy, surf, EGL_WIDTH, &qw);
             g_egl_query_surface(dpy, surf, EGL_HEIGHT, &qh);
+            if (known && qw > 0 && qh > 0) {
+                pthread_mutex_lock(&g_surf_lock);
+                SurfRecord *r2 = find_surf_locked(surf);
+                if (r2) {
+                    r2->last_qw = qw;
+                    r2->last_qh = qh;
+                }
+                pthread_mutex_unlock(&g_surf_lock);
+            }
         }
         static int unk_logs = 0;
         if (known || unk_logs < 30) {
             if (!known) unk_logs++;
-            LOGI("SWAP#%llu surf=%p known=%d q=%dx%d rec=%dx%d composer=%d bypass=%d mode=%d caller=%s",
-                 (unsigned long long)cnt, surf, known ? 1 : 0, qw, qh, rw, rh,
+            LOGI("SWAP#%llu app=%d surf=%p known=%d q=%dx%d rec=%dx%d composer=%d bypass=%d mode=%d caller=%s",
+                 (unsigned long long)cnt, (int)g_target_app, surf, known ? 1 : 0, qw, qh, rw, rh,
                  is_composer ? 1 : 0, bypass ? 1 : 0, mode, caller_so_name(ret_addr));
         }
     }
@@ -477,6 +616,8 @@ static void *monitor_thread(void *) {
 
     // Wait for lybfghook to patch libEGL.so, then hijack and keep watching
     bool h_create = false, h_destroy = false, h_makecur = false, h_swap = false;
+    bool live_hooks_installed = false;
+    bool sw_hooks_installed = false;
     while (true) {
         h_create  = hijack_lyb_slot(p_create,  (void *)route_create_window_surface, (void **)&g_lyb_create,       "eglCreateWindowSurface");
         h_destroy = hijack_lyb_slot(p_destroy, (void *)route_destroy_surface,       (void **)&g_lyb_destroy,      "eglDestroySurface");
@@ -484,6 +625,14 @@ static void *monitor_thread(void *) {
         h_swap    = hijack_lyb_slot(p_swap,    (void *)route_swap_buffers,          (void **)&g_lyb_swap,         "eglSwapBuffers");
 
         if (h_create && h_destroy && h_makecur && h_swap) {
+            if (g_target_app == APP_DOUYIN) {
+                if (!live_hooks_installed) {
+                    live_hooks_installed = live_bridge::install_hooks();
+                }
+                if (!sw_hooks_installed) {
+                    sw_hooks_installed = sw_bridge::install_hooks();
+                }
+            }
             usleep(2000000); // re-verify every 2s in case lybfghook re-patches
         } else {
             usleep(20000);   // 20ms poll until lybfghook activates
@@ -493,13 +642,19 @@ static void *monitor_thread(void *) {
 }
 
 static void on_pre_app(void *, AppSpecializeArgs *args) {
-    g_is_douyin = false;
+    g_target_app = APP_NONE;
     if (!g_env || !args || !args->nice_name || !(*args->nice_name)) return;
     const char *name = g_env->GetStringUTFChars(*args->nice_name, nullptr);
     if (name) {
         if (strcmp(name, "com.ss.android.ugc.aweme") == 0) {
-            g_is_douyin = true;
-            LOGI("preAppSpecialize matched target: %s", name);
+            g_target_app = APP_DOUYIN;
+        } else if (strcmp(name, "tv.danmaku.bili") == 0) {
+            g_target_app = APP_BILI_MAIN;
+        } else if (strcmp(name, "tv.danmaku.bili:ijkservice") == 0) {
+            g_target_app = APP_BILI_IJK;
+        }
+        if (g_target_app != APP_NONE) {
+            LOGI("preAppSpecialize matched target: %s (app=%d)", name, (int)g_target_app);
         }
         g_env->ReleaseStringUTFChars(*args->nice_name, name);
     }
@@ -509,7 +664,7 @@ static void on_pre_server(void *, void *) {}
 static void on_post_server(void *, const void *) {}
 
 static void on_post_app(void *, const AppSpecializeArgs *) {
-    if (!g_is_douyin) return;
+    if (g_target_app == APP_NONE) return;
 
     pthread_t tid;
     if (pthread_create(&tid, nullptr, monitor_thread, nullptr) == 0) {

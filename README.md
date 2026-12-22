@@ -1,100 +1,105 @@
-# LYB FG Douyin Guard (`lybfg_douyin_fix`)
+# LYB FG Video Guard (`lybfg_douyin_fix`)
 
-解决 **LYB FrameGen (`lybfghook`)** 在刷抖音（`com.ss.android.ugc.aweme`）时出现的三类典型故障的轻量级 Zygisk 伴侣模块：
+配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.2.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）**，解决视频补帧场景下的核心痛点：
 
-1. **左下角帧率 OSD 叠层**：同一画面上叠加一大一小两层错位 OSD（甚至底层显示 `60 | GL`、上层显示 `120 | GL`）。
-2. **部分视频补帧错乱 / 严重重影鬼影**：特定分辨率视频（常见 `1080x1920`、`1080x2340`、`864x1152`）出现双影或画面异常。
-3. **周期性卡顿与帧率腰斩**：视频源帧率跌至 `12~14fps`，每输出 4 帧后停顿 `60~100ms`。
+- **抖音短视频（`com.ss.android.ugc.aweme`）**：消除离屏 `SurfaceTexture` 引发的双重补帧、左下角双层 OSD 叠层、部分分辨率重影鬼影以及 `60~104ms` 周期性卡顿。
+- **抖音直播（`LivePlayActivity`）**：
+  - **硬解直播间（`LiveBridge`）**：将 `MediaCodec` 直出零拷贝硬件流通过 `AImageReader -> AHardwareBuffer -> EGLImage -> GLES OES -> eglSwapBuffers` 无缝送入 `lybfghook`，实现稳定 **120fps** 补帧；
+  - **ByteVC2 / ByteVC1 软解直播间（`SwBridge`）**：拦截 `libttmplayer.so` 对屏幕窗口的 `ANativeWindow_lock / unlockAndPost` CPU 直写路径，通过三缓冲零撕裂中转到 GPU 纹理 + `eglSwapBuffers`，同样稳跑 **120fps**；
+  - **双屏 / 分屏 / 连麦直播间护栏**：单主视频互斥机制，防止“上游戏 + 下主播”或双人连麦时双路抢占单通道补帧引擎导致的 `75ms` 交替冻结卡顿，主画面独占 120fps 补帧、副画面原生流畅渲染。
+- **官方 B 站（`tv.danmaku.bili` & `tv.danmaku.bili:ijkservice`）**：
+  - 旁路 B 站 `libchronos.so` 弹幕渲染引擎与 `:ijkservice` 离屏 `SurfaceTexture`，**保留非视频页面与弹幕 185Hz（原生高刷）满帧流畅**，同时让视频主体稳定补帧至 **120fps**。
 
 ---
 
-## 问题根因
-
-`lybfghook` 对进程内全局 `/system/lib64/libEGL.so`（`eglCreateWindowSurface` / `eglDestroySurface` / `eglMakeCurrent` / `eglSwapBuffers`）执行了 Dobby inline hook。
-
-抖音在播放触发超分 / 后处理管线的视频时，会串联使用 **两级 `EGLSurface`**：
+## 工作原理概览
 
 ```mermaid
-flowchart LR
-    A["libttmplayer.so<br/>离屏 SurfaceTexture (usage=0x100, 720p)"]
-    -->|"第 1 次 eglSwapBuffers"| B["TextureRender / libandroid_runtime.so<br/>1.5x 超分到 [BBQ] ttPlayer (usage=0x900, 1080p)"]
-    -->|"第 2 次 eglSwapBuffers"| C["SurfaceFlinger 上屏"]
+flowchart TD
+    A["应用启动 (preAppSpecialize 精准匹配目标包名)"]
+    A --> B["接管 lybfghook 对 libEGL.so 的 4 个 Hook 槽位"]
+    B --> C{"EGLSurface 智能分流"}
+    C -->|"离屏 SurfaceTexture (!HW_COMPOSER)<br/>小尺寸窗口 / B站 libchronos.so 弹幕"| D["直走原版 libEGL.so 跳板<br/>(原生 185Hz，不进补帧)"]
+    C -->|"屏幕主视频 Surface (HW_COMPOSER)<br/>单主视频互斥护栏"| E["进入 lybfghook 光流补帧<br/>(稳跑 120fps)"]
+    C -->|"双屏/连麦并发副画面"| D
+
+    A -->|"仅抖音进程"| F["LiveBridge: MediaCodec 直出桥<br/>(AImageReader -> EGLImage OES)"]
+    A -->|"仅抖音进程"| G["SwBridge: ByteVC2/CPU 软解桥<br/>(ANativeWindow_lock -> 三缓冲 GL2D)"]
+    F -->|"eglSwapBuffers"| C
+    G -->|"eglSwapBuffers"| C
 ```
 
-- **修复前**：`lybfghook` 未区分离屏 `SurfaceTexture` 与主屏窗口，对两级 `eglSwapBuffers` **各做了一次光流补帧并各画了一遍 OSD**，导致前级 OSD 被超分放大垫底、前级插帧被二次光流算炸、两级队列互相阻塞暴卡。
-- **本模块做法**：
-  - 仅在 `preAppSpecialize` 精确匹配 `com.ss.android.ugc.aweme` 时激活（其他应用与系统服务零注入、零影响）；
-  - 还原 `/system/lib64/libEGL.so` 原始 16 字节指令跳板，并在 `lybfghook` 挂钩后接管其跳转槽位；
-  - 通过 `ANativeWindow::query(NATIVE_WINDOW_CONSUMER_USAGE_BITS)` 识别不含 `GRALLOC_USAGE_HW_COMPOSER (0x800)` 的离屏 `SurfaceTexture` 及小尺寸 Surface，将其直接路由至原始未 hook 的 `libEGL.so`，**仅让真正上屏的主视频窗口进入 `lybfghook`**，同时加线程级重入保护。
+- **精准作用域**：仅在 `com.ss.android.ugc.aweme`、`tv.danmaku.bili`、`tv.danmaku.bili:ijkservice` 中激活，其他应用与系统服务零注入、零影响。
+- **零外部库依赖**：`-nostdlib++` 编译，动态依赖仅 `liblog.so` / `libdl.so` / `libm.so` / `libc.so`，所有 NDK / EGL / GLES2 API 运行期动态解析。
 
 ---
 
 ## 适用环境
 
-- **架构**：`arm64-v8a`（64 位抖音）
+- **架构**：`arm64-v8a`
 - **Root 框架**：Magisk / KernelSU / KernelSU-Next / APatch（需开启 Zygisk / Zygisk Next / ReZygisk）
 - **补帧模块**：已安装并启用 `lybfghook`（LYB FrameGen）
-- **实测机型**：Redmi K100 Pro Max（`songyuan`，高通 `canoe`，Android 17 / HyperOS V816，Zygisk Next 1.5.2，`lybfghook v0.6.4300_public`）
+- **实测机型**：Redmi K100 Pro Max（`songyuan`，高通 `canoe`，Android 17 / HyperOS 4，Zygisk Next 1.5.2，`lybfghook v0.6.4300_public`）
 
-> **跨版本提示（v1.0.0）**：本版本跳板直接复用 `/system/lib64/libEGL.so` 4 个函数前 16 字节（Android 15~17 含 PAC 机型通常无 PC 相对指令，运行稳定）。个别旧版 Android（如 Android 13/14）若前 16 字节含 PC 相对指令可能不兼容；如遇抖音闪退，用下方热开关命令即可秒关，不会导致变砖。跨机型通用加固已在 `v1.1.0` 计划中（见 [HANDOFF.md](HANDOFF.md)）。
+> **安全与兼容提示**：本模块不修改任何系统分区与开机脚本，自带秒级热开关；跨版本旧版 Android 若遇不兼容或异常，用下方热开关命令即可即时停用，绝不会导致变砖。
 
 ---
 
-## 安装与使用（傻瓜式步骤）
+## 安装与配置（傻瓜式步骤）
 
 ### 第一步：刷入模块
-1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载 `LYBFGDouyinGuard_lybfg_douyin_fix_v1.0.0.zip`。
-2. 打开 **Magisk / KernelSU / APatch** ->「模块」->「从本地安装」，选中刚下载的 zip 刷入。
+1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.2.0.zip`。
+2. 打开 **Magisk / KernelSU / APatch** →「模块」→「从本地安装」，选择下载的 zip 刷入。
 3. **重启手机**一次使 Zygisk 模块生效。
 
-### 第二步：调整 LYB FrameGen 中的抖音配置（非常重要）
-不要在抖音里写死 `30 -> 120`（`fpslimit=30;fgcount=3`）或固定 `framepace=4`，否则 24/25/60fps 视频和图文仍会卡顿。推荐配置：
+### 第二步：在 LYB FrameGen App 中配置目标应用（重要）
 
-- **Mode（模式）**：`GPU (Recommended)`（`method=3`）
-- **Preset（预设）**：`Auto Uncapped (For Video Player)`（`fgcount=-3`，不要开 FPS Limit）
-- **Frame Pacing**：`Auto v3`（`framepace=-1000`）
-- **FPS Threshold（跳过阈值）**：`20fps`（`skipfg=50`，防止图文/低帧率画面误补帧卡顿）
-- **Refining Mode**：`Disabled`（`a640c=0`，减少伪影与算力开销）
-- **Library Name**：`libttmplayer.so`
-- **Overlay（OSD）**：先开启 `Show FPS, Refresh Rate, API`（`debugui=13`）确认单层无叠层、满帧流畅后，日常可按喜好改为 `Disabled`（`debugui=0`）
+> **注意**：请务必直接在 **LYB FrameGen App 界面** 中修改并点击保存，直接改底层配置文件可能不会同步到 `lybfghook`。
 
-### 第三步：屏幕刷新率建议
-如果你的屏幕支持 `144Hz / 165Hz / 185Hz`，建议用刷新率工具（如 RRS 单应用刷新率）将**抖音前台设为 `120Hz`**、退出后恢复最高刷新率，与 `24/30/60 -> 120fps` 完美整除，避免非整数分频抖动。
+1. **抖音（`com.ss.android.ugc.aweme`）**：
+   - **开启帧生成**：勾选
+   - **Game Lib**：`(GL) libttmplayer.so`
+   - **Mode**：`GPU (Recommended)`
+   - **Refining Mode**：`Disabled`
+   - **OSD**：可按个人喜好开启或关闭
+2. **哔哩哔哩（`tv.danmaku.bili`）**：
+   - **开启帧生成**：勾选
+   - **Game Lib**：**必须选择 `(GL) libchronos.so`**（切勿保持默认 `Vulkan`，否则 `lybfghook` 不会挂钩 `libEGL.so`；本模块会自动把 `libchronos.so` 弹幕分流回原生 185Hz，同时让视频走 120fps 补帧）
+   - **Mode**：`GPU (Recommended)`
+   - **Refining Mode**：`Disabled`
 
 ---
 
-## 热开关、调试与兜底命令（无需重启手机）
+## 热开关与排障命令（无需重启，重开 App 即生效）
 
 ```sh
-# 临时停用本模块旁路（恢复 lybfghook 原始行为，重开抖音生效）
+# 1. 一键停用整个保护模块（恢复 lybfghook 原始行为）
 su -c "touch /data/local/tmp/lybfg_fix.off"
 
-# 重新启用
-su -c "rm -f /data/local/tmp/lybfg_fix.off"
+# 2. 仅停用抖音直播桥（保留抖音短视频与 B 站保护）
+su -c "touch /data/local/tmp/lybfg_live.off"
 
-# 查看实时 EGLSurface 分流日志（确认 composer=0 已被 bypass=1）
-su -c "logcat -d -b all | grep LybFgFix | tail -n 30"
+# 3. 仅停用抖音 ByteVC2 CPU 软解桥（保留硬解直播桥）
+su -c "touch /data/local/tmp/lybfg_sw.off"
 
-# 切换运行模式（默认 1）
-# 0 = 纯观测日志（不拦截）
-# 1 = 绕过非 HW_COMPOSER 离屏 Surface 与小窗（推荐默认）
-# 2 = 在 1 基础上仅允许最新活跃主屏窗口走 lybfghook
-su -c "echo 1 > /data/local/tmp/lybfg_fix.mode"
+# 恢复全部功能
+su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off"
+
+# 查看模块实时工作日志
+su -c "logcat -d -b all | grep LybFgFix | tail -n 40"
 ```
 
 ---
 
 ## 从源码构建
 
-本机配置好 Android NDK（默认脚本路径指向 NDK r28）后，在项目根目录执行：
+本机配置好 Android NDK（默认脚本指向 NDK r28）后，在项目根目录执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_and_pack.ps1
 ```
 
-脚本会自动使用 `-nostdlib++` 编译 `arm64-v8a.so`、校验 `NEEDED` 不包含 `libc++_shared.so`、校验 `zygisk_module_entry` 导出符号，并打包生成标准刷机 zip。
-
-更多底层排查细节、实测对比数据、避坑记录与 `v1.1.0` 开发计划请参阅 [HANDOFF.md](HANDOFF.md)。
+脚本会自动使用 `-nostdlib++` 编译 `arm64-v8a.so`，自动校验 ELF `NEEDED`（不含 `libc++_shared.so`）与 `zygisk_module_entry` 导出符号，并按 `module/module.prop` 版本号打包生成标准刷机 zip。
 
 ---
 
