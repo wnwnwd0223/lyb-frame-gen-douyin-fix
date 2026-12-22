@@ -1,206 +1,164 @@
-# LYB FrameGen 抖音补帧故障排查与根治交接包（Agent Handoff）
+# LYB FG Video Guard (`lybfg_douyin_fix`) — 完整交接文档（Agent Handoff v1.2.0）
 
-> **当前状态**：`v1.0.0` 已在真机（红米 K100 Pro Max / `songyuan`，Android 17 / HyperOS V816）完成根因定位、原生 Zygisk 伴侣模块落地与 12+ 条连刷验收，用户侧已正常使用。  
-> **交接目标**：让接手的 Agent 在无需重新踩坑的前提下，快速理解底层根因、已部署改动、本机工具链，并可直接推进 `v1.1.0` 跨机型/跨 Android 版本通用化或适配其他 App。
+> **当前状态**：**`v1.2.0`** 已完成开发、真机实测验证，并已合并回 `main`、推送至 GitHub（含 Release zip：[v1.2.0](https://github.com/wnwnwd0223/lyb-frame-gen-douyin-fix/releases/tag/v1.2.0)）。  
+> **覆盖能力**：抖音短视频防双重补帧/叠层 + 官方 B 站（非视频/弹幕 185Hz + 视频 120fps）+ 抖音直播全路径（硬解 `MediaCodec` + ByteVC2/ByteVC1 CPU 软解 + 双屏/连麦防互卡）。  
+> **交接目标**：让新会话的 Agent 在 **0 重复踩坑** 的前提下，3 分钟内完整接手项目、遵守用户偏好与安全底线，并直接推进下一阶段功能（新 App 适配或跨机型通用加固）。
 
 ---
 
-## 1. 环境与工具链速查
+## 0. 用户偏好、授权与协作约定（必读！）
 
-| 项目 | 实测值 / 路径 |
+1. **沟通风格**：始终使用**通俗易懂、简洁的中文**；用户是编程新手但点子丰富，需用户手动操作时给出傻瓜式分步指引。
+2. **手机操作授权**：用户已明确授权 Agent 直接通过 `adb` 切换 App、滑动视频/直播间、截屏和检查日志；**重启手机前仍需先征得用户同意**，锁屏不绕过（请用户手动解锁）。
+3. **肉眼验收习惯**：每次改完刷机并重启测试后，**将测试中的视频或直播画面留在手机屏幕上继续播放**，方便用户直接肉眼观察补帧效果。
+4. **遇卡点立刻沟通**：如果遇到卡住的阻塞点（如必须点 App UI 设置、找不到某个直播类型），**及时直接问用户**，不要原地打转。
+5. **用户明确保留的个性化设置（切勿误当成 Bug 修改！）**：
+   - **抖音 OSD 是用户刻意关闭的**（`debugui` 关），不要提示“抖音没显示 OSD”也不要帮他打开。
+   - **B 站非视频界面与弹幕必须保持 `185Hz`**（不要把 B 站降锁到 120Hz），视频主体补帧到 **120fps** 是用户期望的效果。
+6. **分支开发习惯**：以后每适配一个新 App 或大功能，先从 `main` 拉新分支开发（例如 `feat/xxx-support`），真机验收无误后再合并回 `main` 并打 tag 推送，保持 `main` 随时可用。
+7. **手机模块安全底线**：严禁动系统分区、高危开机脚本或清数据；保留手机备份与秒级热开关；严禁覆盖或外泄 LYB 配置文件首行 `key;` 授权密钥。
+
+---
+
+## 1. 当前项目与真机状态快照
+
+| 项目 | 当前值 / 路径 |
 | :--- | :--- |
-| 测试设备 | `M098FE` / `songyuan`（红米 K100 Pro Max），高通 `canoe`，Android 17，HyperOS `V816`，屏幕 `1200x2608`（支持 `60/90/120/144/165/185 Hz`） |
+| 项目根目录 | `F:\AI\Projects\Frame gen Fix` |
+| GitHub 仓库 | `https://github.com/wnwnwd0223/lyb-frame-gen-douyin-fix` |
+| 当前分支与版本 | `main`（已合并 `feat/bilibili-support` 与 `feat/douyin-live`，tag `v1.2.0`，`versionCode=130`） |
+| 手机端模块状态 | 已通过 `ksud module install` 预刷 `v1.2.0` 至 `/data/adb/modules_update/lybfg_douyin_fix/`（当前运行 `v1.2.0-beta.3`，下次重启自动无缝升级为 `v1.2.0`） |
+| 测试设备 | `ee71926` / 红米 K100 Pro Max（`songyuan`，高通 `canoe`），Android 17，HyperOS `OS4.0.9.0`，屏幕 `1200x2608`（支持 `60/90/120/144/165/185 Hz`） |
 | Root / Zygisk | KernelSU (`32680`) + Zygisk Next `1.5.2 (864-a4a72ce-release)` + `hybrid_mount` |
-| 目标补帧模块 | `lybfghook` `v0.6.4300_public`（`/data/adb/modules/lybfghook/zygisk/arm64-v8a.so`），配套 App `com.lybxlpsv.framegen` |
-| 目标应用 | 抖音 `com.ss.android.ugc.aweme`（测试版本 `41.0.0`，arm64-v8a） |
-| 刷新率控制 | `RRS` `1.4.9`（`/data/adb/RRS/config`、`/data/adb/RRS/AppList`、`RRS_Daemon`） |
-| 本机 ADB | `C:\Android\sdk\platform-tools\adb.exe`（不在默认 `PATH` 中，调用需写绝对路径） |
+| 宿主补帧模块 | `lybfghook` `v0.6.4300_public`（`/data/adb/modules/lybfghook/zygisk/arm64-v8a.so`），配套 App `com.lybxlpsv.framegen` |
+| 刷新率控制 | `RRS` `1.4.9`（`/data/adb/RRS/config`、`/data/adb/RRS/AppList`） |
+| 本机 ADB | `C:\Android\sdk\platform-tools\adb.exe`（不在默认 `PATH`，调用请用绝对路径） |
 | 本机 NDK | `C:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin\`（`aarch64-linux-android30-clang++.cmd` / `llvm-readelf.exe` / `llvm-objdump.exe`） |
-| 手机备份路径 | `/data/local/tmp/lyb_diag_backup_20261212/`（含原版 `lyb_cfg.orig`、`rrs_config.orig`、`AppList.orig`、`99-fg-guard.sh.orig`） |
+| 手机备份路径 | `/data/local/tmp/lyb_diag_backup_20261212/` 与 `/data/local/tmp/lyb_bili_backup_20261222/` |
+| LYB 配置文件 | `/data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3`（**严禁泄露/覆盖第 1 行 `key;`**） |
 
----
-
-## 2. 实锤根因（含反证排错记录）
-
-### 2.1 主因：抖音二段式超分渲染 + `lybfghook` 全局劫持 `libEGL.so` 导致双重补帧与双层 OSD
-
-通过反汇编设备 `/system/lib64/libEGL.so` 与实时 `/proc/<pid>/mem` 读取，确认 `lybfghook` 使用 Dobby 对进程内全局 `/system/lib64/libEGL.so` 的 **4 个函数**打了 16 字节绝对跳 inline hook：
-
-- `eglCreateWindowSurface`（本机偏移 `0x21e48`）
-- `eglDestroySurface`（本机偏移 `0x2205c`）
-- `eglMakeCurrent`（本机偏移 `0x222dc`）
-- `eglSwapBuffers`（本机偏移 `0x226c0`）
-
-每个入口均被覆写为固定 16 字节跳板：
+当前手机 LYB 配置（非密钥行）：
 ```text
-+0x00: 58000051  ldr x17, #8
-+0x04: d61f0220  br  x17
-+0x08: <8-byte target address in lybfghook arm64-v8a.so>
-```
-
-在抖音播放视频时，存在三条渲染路径：
-
-```mermaid
-flowchart LR
-    subgraph P1["路径 A：单级 GL 渲染（1467x2608 / 1200x675）"]
-        A1["MediaCodec 硬解 -> SurfaceTexture"] --> A2["eglSwapBuffers 1次 -> [BBQ] ttPlayer (usage=0x900)"]
-        A2 --> A3["lybfghook 拦截 1次：单层 OSD + 满速 120fps"]
-    end
-
-    subgraph P2["路径 B：二段超分渲染（720p -> 1080x1920 / 1080x2340 / 864x1152）— 原故障路径"]
-        B1["libttmplayer.so -> 离屏 SurfaceTexture (usage=0x100, composer=0, 720p)"]
-        B1 -->|"第1次 eglSwapBuffers (被 lyb 拦截：画大号 OSD + 1次光流补帧)"| B2["libandroid_runtime.so / TextureRender 1.5x 超分"]
-        B2 -->|"第2次 eglSwapBuffers -> [BBQ] ttPlayer (usage=0x900, composer=1, 1080p)"| B3["lyb 再次拦截：画小号 OSD + 2次光流补帧 -> 叠层 + 鬼影 + 60~104ms 暴卡"]
-    end
-
-    subgraph P3["路径 C：硬解直通（1440x2560 等）"]
-        C1["MediaCodec 直接 queueBuffer -> SurfaceView"] --> C2["不经过 EGL，原生 30/60fps 直通"]
-    end
-```
-
-`LybFgFix` 实时日志实锤（同一视频播放期间）：
-```text
-CREATE surf=0x72770a2be0 win=0x721784f500 720x1560  usage=0x100 composer=0 bypass=1 caller=libttmplayer.so
-CREATE surf=0x72770dcff0 win=0x72178501e0 1200x2600 usage=0x900 composer=1 bypass=0 caller=libandroid_runtime.so
-SWAP#60 surf=0x72770a2be0 q=720x1560  composer=0 bypass=1 caller=libttmplayer.so
-SWAP#60 surf=0x72770dcff0 q=1080x2340 composer=1 bypass=0 caller=libandroid_runtime.so
-```
-
-- **为什么左下角 OSD 大小错位叠层（甚至出现底层 `60|GL` 叠上层 `120|GL`）**：第 1 级离屏 720p 上画的 OSD 被第 2 级超分放大 1.35x~1.5x 铺底（且离屏 Surface 拿不到真实刷新率有时显示 `60`），第 2 级在 1080p 上再叠画一层小号 OSD（`120`）。
-- **为什么部分视频补帧严重重影/鬼影**：第 1 级光流中间帧（含已烧录 OSD）被送进第 2 级二次做光流估算，运动向量彻底失真。
-- **为什么视频周期性卡顿（源帧率跌到 12~14fps，每 4 帧停顿 60~104ms）**：两级 `lybfghook` 串联互相阻塞队列并双倍争抢 GPU。
-
-> [!IMPORTANT]
-> **重要反证（避坑记录）**：此前设备上存在脚本 `/data/adb/service.d/99-fg-guard.sh`，其注释误判问题源于 `bytehook-plt-trampolines` 累积。本次对照实验已证伪该归因：`bytehook-plt-trampolines` 是抖音自带 `libbytehook.so` 分配的；在 `tramp=3/4` 状态下，单级渲染视频（`1467x2608` / `1200x675`）依然保持单层 OSD + `120.0fps` 满速；而在 `tramp=2` 时只要撞到二段超分视频（`864x1152` / `1080x1920`），无论 `method=0/3`、`fiwa=0/1`、`glhookpresent=0/1` 均 100% 必现双层 OSD 与卡顿。
-
-### 2.2 次因：参数与刷新率双重冲突
-
-1. **旧 `lybfghook` 配置写死 `30 -> 120`**：原配置 `fgcount=3;fpslimit=30;framepace=4` 导致 24/25fps 视频周期顿挫、60fps 视频被强行限速、低帧率/图文误补帧。
-2. **屏幕刷新率冲突**：`/data/adb/RRS/AppList` 原先将抖音放在 `# 游戏` 段并锁定 `185Hz`，而 `lybfghook` 全局配置 `screenrefresh=120.0`（`185 / 120 = 1.542`，导致约 23% 帧节奏错位抖动）；此外 `RRS/config` 的 `anim_boost=cap` 会在启动抖音时触发 `anim boost 185Hz` 并卡在 185Hz 无法回落 `120Hz`。
-
----
-
-## 3. 已落地的完整解决方案
-
-### 3.1 原生 Zygisk 伴侣模块 `lybfg_douyin_fix`（`v1.0.0`）
-
-- 手机部署位置：`/data/adb/modules/lybfg_douyin_fix/`（`module.prop` + `zygisk/arm64-v8a.so`，权限 `0755/0644`，SELinux `u:object_r:system_file:s0`）。
-- 完整源码位于交接包 [src/main.cpp](src/main.cpp)。
-- **核心机制**：
-  1. **精准进程过滤**：在 Zygisk API v4 `preAppSpecialize` 中通过 `AppSpecializeArgs::nice_name` 精确匹配 `com.ss.android.ugc.aweme`；非目标进程直接返回，零开销零风险。
-  2. **原始函数跳板还原**：直接从磁盘 `/system/lib64/libEGL.so` 解析 `PT_LOAD` 读出 4 个函数的前 16 字节原始指令，在 `mmap` RWX 页构建未 hook 跳板（`orig_*`），不受与 `lybfghook` 加载先后顺序影响。
-  3. **原子接管 Dobby 槽位**：后台线程每 20ms 轮询（接管后降频至 2s 巡检），检测到 `lybfghook` 写入 `58000051 d61f0220` 后，保存原 `lyb` 目标地址并原子覆写 `fn + 8` 的 8 字节跳转目标为路由函数 `route_*`。
-  4. **离屏 Surface 识别与旁路**：在 `route_create_window_surface` 中通过 `ANativeWindow::query`（arm64 偏移 `0x90`，已在设备 `libandroid.so` `<ANativeWindow_getWidth>` 实测核验）读取 `NATIVE_WINDOW_CONSUMER_USAGE_BITS (10)`：
-     - 不含 `GRALLOC_USAGE_HW_COMPOSER (0x800)` 的离屏 `SurfaceTexture` 或 `< 320px` 小尺寸 Surface：标记 `bypass_lyb = true`，全生命周期（Create / MakeCurrent / SwapBuffers / Destroy）直接走 `orig_*`，彻底绕过 `lybfghook`。
-     - 含 `0x800` 的主屏窗口（`[BBQ] ttPlayer`）：正常放行给 `lyb_*`，并叠加 `thread_local int t_in_lyb_swap` 重入守卫。
-  5. **热开关与多模式支持（无需重启）**：
-     - 存在 `/data/local/tmp/lybfg_fix.off` -> 纯旁路直通给 `lybfghook`（一键还原）。
-     - `/data/local/tmp/lybfg_fix.mode`：
-       - `0`：纯观测模式（只打 `LybFgFix` 日志，全放行给 `lyb`）
-       - `1`（默认）：绕过非 `HW_COMPOSER` 离屏 Surface 与 `< 320px` 小窗
-       - `2`：在 `1` 基础上仅允许最新创建的 `HW_COMPOSER` Surface 走 `lyb`
-       - `3`：在 `1` 基础上额外绕过 `w != def_w || h != def_h` 的 Surface
-
-### 3.2 `lybfghook` 抖音推荐配置
-
-文件路径：`/data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3`  
-（注意：首行 `key;...` 为用户授权密钥，**严禁删除、覆盖或外传**；修改后必须恢复 `chown u0_a446:u0_a446` 与 `chmod 600`。）
-
-```text
-key;<REDACTED_USER_LICENSE_KEY>
 global;screenrefresh=120.0
-com.mxtech.videoplayer.pro;method=0;debugui=1;a640q=10;a640b=7;framepace=-1000;vk_flight=3;libname=libmxvp.so;fgcount=-1
-com.ss.android.ugc.aweme;method=3;debugui=13;a640c=0;framepace=-1000;skipfg=50;libname=libttmplayer.so;fgcount=-3
+com.ss.android.ugc.aweme;method=3;a640c=0;framepace=4;libname=libttmplayer.so;fgcount=3;fpslimit=30
+tv.danmaku.bili;method=3;debugui=13;a640c=0;libname=libchronos.so;fgcount=3;fpslimit=30
 ```
 
-关键参数释义（源自设备完整 schema `b208f9fe...`）：
-- `fgcount=-3`：官方 `Auto Uncapped (For Video Player)` 预设，取消 `fpslimit=30` 硬限速；
-- `framepace=-1000`：`Auto v3` 帧步调；
-- `skipfg=50`：低于 `20fps` 自动跳过补帧，避免图文/低帧率画面卡顿；
-- `a640c=0`：关闭易引起伪影和性能损耗的 `Refining Mode`；
-- `debugui=13`：显示 `FPS | Refresh Rate | API`（验证无误后可按需改为 `debugui=0` 隐藏）。
-
-### 3.3 RRS 原生刷新率联动与旧脚本清理
-
-- `/data/adb/RRS/AppList`：将 `com.ss.android.ugc.aweme 抖音 120` 移至 `# 应用（单独刷新率）` 段，实现抖音前台稳定 `120.00 Hz`、退出桌面自动回 `185.00 Hz`。
-- `/data/adb/RRS/config`：将 `anim_boost=cap` 改为 `anim_boost=ladder`、`log=0`。
-- `/data/adb/service.d/99-fg-guard.sh`：已重命名为 `99-fg-guard.sh.disabled`（不再切后台强杀抖音）。
-
 ---
 
-## 4. 验收对比数据（开机后 12 条连刷实测）
-
-| 指标 | 修复前 | 修复后（`v1.0.0` + `120Hz` + 自适应配置） |
-| :--- | :--- | :--- |
-| 抖音前台 / 桌面刷新率 | 全程 `185.00 Hz` | 抖音全程 `120.00 Hz`，回桌面自动 `185.00 Hz` |
-| `1080x1920` / `1080x2340` 二段超分视频 | 源帧率跌至 `12~14fps`（输出 `49~55fps`），`maxgap=60~104.5ms`，严重重影 | **`out=120.0fps`**、**`maxgap=8.8~10.1ms`**、`big(>30ms)=0`、画面无鬼影 |
-| 左下角 OSD | 双层大小/刷新率错位叠层 | 全部单层清晰（`30\|120\|120\|GL` / `31\|124\|120\|GL`） |
-| `1440x2560` 60fps 硬解直通 | 受固定 `fpslimit=30` 干扰 | 原生稳定 `60.0fps`，`maxgap=17.6ms` |
-
----
-
-## 5. 后续 Agent 必读避坑指南
-
-1. **Zygisk Next 模块热更新陷阱**：Zygisk Next 1.5.2 会在开机时打开各模块 `.so` 并缓存 fd（见 `/data/adb/zygisksu/modules_info`）。直接覆盖磁盘上的 `/data/adb/modules/lybfg_douyin_fix/zygisk/arm64-v8a.so` 后重启抖音，进程仍会映射旧的 `(deleted)` inode，**必须重启手机一次**才会加载新 `.so`；验证逻辑微调建议优先利用 `/data/local/tmp/lybfg_fix.mode` 热切换。
-2. **不要在 `postAppSpecialize` 里用 `/proc/self/cmdline` 判包名**：此时进程名尚未切换完毕，会漏匹配；必须保持在 `preAppSpecialize` 用 `args->nice_name` 匹配。
-3. **绝对禁止引入 `libc++_shared.so` 依赖**：编译必须带 `-nostdlib++`，并始终用 `llvm-readelf -d` 核验 `NEEDED` 仅含 `liblog.so / libdl.so / libm.so / libc.so`；一旦依赖 `libc++_shared.so`，Zygote `dlopen` 必静默失败。
-4. **Windows PowerShell 5.1 截屏坑**：不要用 `adb exec-out screencap -p > a.png`（PS 5.1 重定向会转码成 UTF-16LE 损坏 PNG），务必 `adb shell screencap -p /data/local/tmp/a.png` 后再 `adb pull`。
-5. **查看日志语法**：不要用 `logcat -d -s LybFgFix:I LybFgFix:E`，直接用 `logcat -d -b all | grep LybFgFix`。
-
----
-
-## 6. 下一阶段待办 Backlog（可直接接手执行）
-
-### P0：升级 `v1.1.0` 跨机型 / 跨 Android 版本通用发布版
-当前 `v1.0.0` 在测试机 Android 17 上 100% 稳定，但外发给其他机型/旧版 Android 前建议完成以下 4 项加固：
-1. **ARM64 原指令跳板安全检测 / 重定位（`build_orig_trampoline`）**：
-   - 在拷贝 `libEGL.so` 函数前 16 字节前，解码检查 4 条指令是否包含 PC 相对指令（`adr`、`adrp`、`b`、`bl`、`b.cond`、`cbz/cbnz`、`tbz/tbnz`、`ldr literal`）。
-   - 若包含 PC 相对指令，要么做指令重定位（推荐用小型 ARM64 指令修复或静态链接 Dobby/ShadowHook），要么安全返回 `nullptr` 放弃接管并打 `LOGE`（确保绝不导致任何机型抖音闪退）。
-2. **兼容 Dobby 4 字节短跳与不同寄存器**：
-   - 当前 `hijack_lyb_slot` 仅匹配 `0x58000051 d61f0220`（`ldr x17, #8; br x17`）；在部分 ROM/地址布局下 Dobby 可能生成 4 字节 `b imm26`（`(i0 & 0xfc000000) == 0x14000000`）或使用 `x16`（`0x58000050 d61f0200`）。建议兼容这三种跳转格式。
-3. **`ANativeWindow` 查询健壮性（`query_anw`）**：
-   - `w/h/fmt` 优先通过 `dlsym("ANativeWindow_getWidth/Height/Format")` 获取，仅 `usage` 走 `query(win, 10, &usage)`，并在调用前做基本指针范围校验；若 `query` 失败回退为不绕过。
-4. **使用标准刷机包结构打包**：
-   - 本交接包已提供标准 [module/customize.sh](module/customize.sh) 与一键编译打包脚本 [build_and_pack.ps1](build_and_pack.ps1)，取代爱玩机工具箱的旧式 `install.sh` 模板，确保 Magisk / KernelSU / KernelSU-Next / APatch 全兼容。
-
-### P1：扩展与验证增强
-1. **多 App 支持**：支持读取配置文件（如 `/data/adb/lybfg_douyin_fix/packages.txt`，默认包含 `com.ss.android.ugc.aweme`），方便后续快速适配快手、B站、小红书等同样使用二段超分 GL 管线的视频 App。
-2. **补充专项回归场景**：验证画中画（PiP）、小窗模式、抖音直播间内切回推荐流、横屏全屏播放（`1200x675` / `1920x1080`）时的 `LybFgFix` 行为。
-
----
-
-## 7. 交接包目录清单与常用命令
+## 2. 源码架构地图
 
 ```text
-Frame gen Fix/
-├── HANDOFF.md                  # 本交接文档
+F:\AI\Projects\Frame gen Fix\
+├── README.md                  # 面向用户的中文安装与配置说明
+├── HANDOFF.md                 # 本交接文档（跨会话核心上下文）
+├── build_and_pack.ps1         # 一键编译 arm64-v8a.so（-nostdlib++）、ELF 校验、自动按 module.prop 版本打包 zip
+├── verify_douyin.sh           # 抖音连刷帧率与日志验收脚本
 ├── src/
-│   └── main.cpp                # v1.0.0 完整模块源码（与真机运行的 12920B .so 一致）
-├── module/
-│   ├── module.prop             # 模块元信息
-│   ├── customize.sh            # 标准 Magisk/KSU/APatch 安装脚本
-│   ├── META-INF/...            # 兼容 Magisk 的标准 update-binary / updater-script
-│   └── zygisk/arm64-v8a.so     # 编译验证通过的二进制产物
-├── build_and_pack.ps1          # 一键编译、ELF 依赖自检、生成标准刷机 zip
-├── verify_douyin.sh            # 推到手机执行的连刷帧率 & LybFgFix 验收脚本
-└── LYBFGDouyinGuard_lybfg_douyin_fix_v1.0.0.zip  # 打包好的标准刷机包（可由 build_and_pack.ps1 重新生成）
+│   ├── main.cpp               # Zygisk API v4 入口 + libEGL.so 4 槽位路由 + 离屏/弹幕过滤 + 单主视频互斥护栏
+│   ├── live_bridge.h          # 抖音硬解直播零拷贝桥（MediaCodec -> AImageReader -> EGLImage -> GLES OES -> eglSwapBuffers）
+│   └── sw_bridge.h            # 抖音软解直播三缓冲桥（ANativeWindow_lock/unlockAndPost -> GL2D Texture -> eglSwapBuffers）
+└── module/
+    ├── module.prop            # 模块元信息（id=lybfg_douyin_fix，version=v1.2.0，versionCode=130）
+    ├── customize.sh           # 标准 Magisk / KernelSU / APatch 安装脚本
+    ├── META-INF/...           # 标准刷机包脚本
+    └── zygisk/arm64-v8a.so    # 编译产物（.gitignore 忽略，仅发 Releases）
 ```
 
-### 常用命令速查
-- **一键编译并打包标准模块 zip**（PowerShell）：
+---
+
+## 3. 已完成适配的三大场景与底层原理
+
+### 3.1 抖音短视频（`com.ss.android.ugc.aweme`，v1.0.0）
+- **根因**：`lybfghook` 对全局 `/system/lib64/libEGL.so` 4 个函数（`eglCreateWindowSurface` / `eglDestroySurface` / `eglMakeCurrent` / `eglSwapBuffers`）打了 Dobby 16 字节 inline hook。抖音超分管线会串联两级 `EGLSurface`（`libttmplayer.so` 离屏 `SurfaceTexture` `usage=0x100` → `TextureRender` 1.5x 超分到 `[BBQ] ttPlayer` `usage=0x900`），两级都被补帧导致双层 OSD 叠层、鬼影和 `60~104ms` 周期暴卡。
+- **解法**：在 `preAppSpecialize` 匹配目标包名后，从磁盘 `/system/lib64/libEGL.so` 还原 16 字节原始跳板并原子接管 `lybfghook` 的 8 字节跳转槽位；通过 `ANativeWindow::query(NW_CONSUMER_USAGE_BITS)` 识别不含 `GRALLOC_USAGE_HW_COMPOSER (0x800)` 的离屏 `SurfaceTexture` 与 `<320px` 小窗，直接路由给原版 `libEGL.so`，仅让主视频上屏窗口进入 `lybfghook`。
+- **历史反证（避免误判）**：旧脚本 `99-fg-guard.sh`（已禁用为 `.disabled`）曾误判问题源于 `bytehook-plt-trampolines`，已实测证伪，真正根因就是二段超分离屏 `SurfaceTexture`。
+
+### 3.2 官方 B 站（`tv.danmaku.bili` & `tv.danmaku.bili:ijkservice`，v1.1.0-beta.1）
+- **根因 1**：LYB App 默认对 B 站配的是 `Vulkan`，导致 `lybfghook` 根本没挂钩 `libEGL.so`，而 B 站播放器和弹幕全走 OpenGL ES。必须在 LYB App UI 里把 B 站 Game Lib 改为 **`(GL) libchronos.so`** 并保存，`lybfghook` 才会挂钩主进程与 `:ijkservice` 的 `libEGL.so`。
+- **根因 2**：挂钩 `libEGL.so` 后，B 站 `libchronos.so` 185fps 弹幕引擎与 `:ijkservice` 离屏 `SurfaceTexture` 都会误入 `lybfghook`（被内部 `clock_nanosleep` 拖死，弹幕暴跌至 `0~60fps / 302.4ms` 卡顿，视频也跟着抖动）。
+- **解法**：在 `src/main.cpp` 中识别 `APP_BILI_MAIN` / `APP_BILI_IJK`，将 `caller == "libchronos.so"` 的全部 EGL 调用（Create / MakeCurrent / SwapBuffers / Destroy，含 late-bypass 兜底）以及 `:ijkservice` 的非 HWC 离屏 Surface 全部旁路至原版 `libEGL.so`。
+- **实测结果**：主页/非视频/弹幕恢复 **184.6~185Hz（`maxgap=5.4ms`）**，横竖屏多视频主体稳跑 **120.1~122.6fps（`>30ms=0`）**。
+
+### 3.3 抖音直播全路径（`LivePlayActivity`，v1.2.0）
+抖音直播实测存在 **3 种完全不同的渲染形态**，现已全部打通：
+1. **绝大多数直播间（H.264/H.265 硬件解码直出，`src/live_bridge.h`）**：
+   - **根因**：直播播放器把 `[BBQ] live-player-surface-*` 直接交给 `MediaCodec`（`c2.qti.hevc.decoder`，`NATIVE_WINDOW_API_MEDIA = 3`），零拷贝输出 `Y_CBCR_420_VENUS_UBWC` 直达 SurfaceFlinger，全程不经过 `eglSwapBuffers`。
+   - **解法**：Inline hook `libstagefright.so` 的 5 参 `MediaCodec::configure`、`setSurface`、`stop`、`reset`、`release`。仅对 `APP_DOUYIN` 的解码器 + `GRALLOC_USAGE_HW_COMPOSER` 屏幕窗口启用代理，用 `AImageReader` 接住 `MediaCodec` 输出的 `AHardwareBuffer`，专职 GL 线程通过 `EGLImageKHR` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝绘制到真 `Surface` 并调 `eglSwapBuffers` 进入 `lybfghook`（同时同步 `setBuffersGeometry` 为视频实际裁剪分辨率，由 HWC 硬件缩放省 4 倍 GPU）。
+2. **极个别直播间（ByteVC2 / H.266 或 ByteVC1 CPU 软解直出，`src/sw_bridge.h`）**：
+   - **根因**：高通硬件解码器不支持字节自研 ByteVC2（`ByteVC2_dec`，线程 `bvc2dec_routine` + `VOutle2-L20`），`libttmplayer.so` 改用 CPU 软解并通过 `libandroid.so` 的 `ANativeWindow_lock` + `ANativeWindow_unlockAndPost`（`NATIVE_WINDOW_API_CPU = 2`）直接往屏幕写 `RGBX_8888` 30fps 像素，绕过了 `MediaCodec` 和 `EGL`。
+   - **解法**：Inline hook `libandroid.so` 的 `ANativeWindow_setBuffersGeometry`、`ANativeWindow_lock`、`ANativeWindow_unlockAndPost`，**仅匹配调用方为 `libttmplayer.so` / `libliveplayer2.so`** 的 HWC 屏幕窗口（绝不碰 `libanimax.so` / GIF / `Canvas.lockCanvas`）。返回三缓冲零撕裂 CPU 内存槽，在专职 GL 线程 `glTexSubImage2D` 上传并 `eglSwapBuffers` 进入 `lybfghook`；支持 1.5 秒空闲自动回收退出 + 外部接管即刻释放。实测 ByteVC2 连麦直播间稳跑 **120.0fps（每帧 8.33ms）**，方向/色彩/比例 100% 正确。
+3. **双屏 / 分屏游戏+主播 / 连麦直播间（`src/main.cpp` Single Active FrameGen Guard）**：
+   - **根因**：例如“上游戏（`1280x1206 fmt=2`）+ 下主播（`1200x675 fmt=4`）”在同一渲染线程里交替对两个真屏幕 `SurfaceView` 调 `eglSwapBuffers`，双双进入单通道的 `lybfghook` 导致每帧互相阻塞 **~75ms** 交替抽搐卡顿且光流互相污染。
+   - **解法**：在 `route_swap_buffers` 加入单主视频动态互斥护栏：同一 350ms 活跃窗口内只允许 1 个主画面进入 `lybfghook`（优先级：`fmt != 4` 高于 `fmt == 4`，同级时面积显著大者胜出），副画面自动动态旁路至原版 `eglSwapBuffers` 原生流畅播放；切房间或旧窗口销毁/停更 >350ms 后无缝交接，且单画面永不误伤。
+
+---
+
+## 4. 已验证的 Android 17 / ARM64 系统 ABI 速查表
+
+> 所有偏移均直接反汇编自本机 `/system/lib64/` 二进制文件（此前反汇编检查过的库曾缓存在上一会话 scratch 目录；如新会话需再次查看，直接 `adb pull /system/lib64/<lib>.so` 即可）。
+
+| 目标 | 验证结论 |
+| :--- | :--- |
+| `ANativeWindow::query` | 偏移 **`+0x90`**（`libandroid.so <ANativeWindow_getWidth>`） |
+| `ANativeWindow::perform` | 偏移 **`+0x98`**（`libandroid.so <ANativeWindow_lock/unlockAndPost>`） |
+| `android::Surface*` ↔ `ANativeWindow*` | **`+0x10`** 偏移！（`libgui.so <Surface::hook_query>` 有 `sub x21, x0, #0x10`）。必须使用 `surface_to_anw(s) = (uint8_t*)s + 0x10` 与 `anw_to_surface(w) = (uint8_t*)w - 0x10`，**切忌直接强转，否则必在 `hook_lockBuffer_DEPRECATED` 触发 SIGSEGV**！ |
+| `libstagefright.so` `MediaCodec` 5 个 Hook 目标 | 5 参 `configure` (`_ZN7android10MediaCodec9configureERKNS_2spINS_8AMessageEEERKNS1_INS_7SurfaceEEERKNS1_INS_7ICryptoEEERKNS1_INS_8hardware3cas6native4V1_012IDescramblerEEEj`)、`setSurface`、`stop`、`reset`、`release` 前 16 字节均以 `paciasp` 开头，**0 条 PC 相对指令**；`const sp<T>&` 为指向 `T*` 的 8 字节指针。 |
+| `libandroid.so` `ANativeWindow_lock` / `unlockAndPost` | `ANativeWindow_lock` 仅 24B、`ANativeWindow_unlockAndPost` 仅 16B，无法做 `+16` 跳板；它们逐指令等价于 `win->perform(win, 11, buf, bounds)` 与 `win->perform(win, 12)`，因此采用 16B 直跳 Hook + 原生调用 `perform(11/12)`。`ANativeWindow_setBuffersGeometry` 为 144B，前 16B 无 PC 相对指令，可用标准跳板。 |
+
+---
+
+## 5. 高价值避坑黑名单（新会话必看！）
+
+1. **LYB 配置文件不能用 shell 直接改**：直接修改 `/data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4...` 不会同步到 `lybfghook`（`zn-zygisk-companion64` 仅在 LYB FrameGen App UI 点击保存时生效）。如需改某 App 的 Game Lib 或开关，**直接请用户在 LYB App UI 里选择并保存**。
+2. **Zygisk Next 1.5.2 必须重启手机才加载新 `.so`**：开机时 Zygisk Next 会缓存模块 `.so` 的 fd，只覆盖 `.so` 重开 App 仍会映射到旧 `(deleted)` inode。标准更新流程：`build_and_pack.ps1` → `adb push` → `ksud module install` → 征得用户同意后 `adb reboot`。
+3. **绝对禁止依赖 `libc++_shared.so`**：编译参数必须保留 `-nostdlib++`，且每次都核验 `llvm-readelf -d` 的 `NEEDED` 仅有 `liblog.so / libdl.so / libm.so / libc.so` 和导出符号 `zygisk_module_entry`。
+4. **不要在 `postAppSpecialize` 用 `/proc/self/cmdline` 判包名**：此时进程名可能未切完，必须坚持在 `preAppSpecialize` 用 `args->nice_name` 匹配。
+5. **Windows PowerShell 5.1 & ADB 命令坑**：
+   - Shell 是 Windows PowerShell 5.1，**不能用 `&&` / `||`**（用 `;` 并检查 `$LASTEXITCODE`）。
+   - 多行 root 命令请用 `@' ... '@ | & $adb shell su` 管道，不要写 `su -c "a; b"`（`;` 会在 `su` 外裂开）。
+   - 截屏请 `screencap -p /data/local/tmp/x.png` 后 `adb pull`，不要用 `exec-out > x.png`（会被 PS 5.1 转成 UTF-16LE 损坏）。
+   - NDK r28 的 `llvm-objdump` 请用 `--start-address` / `--stop-address`，不要用 `--disassemble=<sym>`。
+   - 抖音冷启动刚进 `SplashActivity` 时深链 `snssdk1128://live` 可能被开屏广告拦住，等 4 秒热启动后再发一次即可稳定进 `LivePlayActivity`。
+   - 测 SurfaceFlinger 层帧率时，层名常含空格（如 `[BBQ] live-player-surface-13#331#332`），shell 变量务必加双引号 `"$LAYER"`。
+
+---
+
+## 6. 常用命令速查（编译 / 刷入 / 调试 / 热开关）
+
+- **一键编译并打包（自动读取 `module/module.prop` 版本号）**：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File "F:\AI\Projects\Frame gen Fix\build_and_pack.ps1"
+  Set-Location 'F:\AI\Projects\Frame gen Fix'
+  powershell -ExecutionPolicy Bypass -File .\build_and_pack.ps1
   ```
-- **手机端查看实时分流日志**：
+- **刷入测试机（需随后重启生效）**：
+  ```powershell
+  $adb = 'C:\Android\sdk\platform-tools\adb.exe'
+  & $adb push 'F:\AI\Projects\Frame gen Fix\LYBFGVideoGuard_lybfg_douyin_fix_v1.2.0.zip' /data/local/tmp/lybfg.zip
+  @'
+  ksud module install /data/local/tmp/lybfg.zip
+  '@ | & $adb shell su
+  ```
+- **查看模块实时日志**：
   ```sh
-  su -c "logcat -d -b all | grep LybFgFix | tail -n 30"
+  su -c "logcat -d -b all | grep LybFgFix | tail -n 50"
   ```
-- **热开关模块（无需重启）**：
+- **独立热开关（无需重启，重开 App 即生效）**：
   ```sh
-  su -c "touch /data/local/tmp/lybfg_fix.off"   # 停用旁路
-  su -c "rm -f /data/local/tmp/lybfg_fix.off"   # 恢复启用
+  su -c "touch /data/local/tmp/lybfg_fix.off"   # 关总模块（纯透传给 lybfghook）
+  su -c "touch /data/local/tmp/lybfg_live.off"  # 仅关抖音直播桥（硬解+软解）
+  su -c "touch /data/local/tmp/lybfg_sw.off"    # 仅关抖音 ByteVC2 软解桥
+  su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off" # 全部恢复
   ```
-- **手机端一键全量回滚到本次排查前状态**：
-  ```sh
-  su -c "cp /data/local/tmp/lyb_diag_backup_20261212/lyb_cfg.orig /data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3 && chown u0_a446:u0_a446 /data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3 && chmod 600 /data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3 && cp /data/local/tmp/lyb_diag_backup_20261212/AppList.orig /data/adb/RRS/AppList && cp /data/local/tmp/lyb_diag_backup_20261212/rrs_config.orig /data/adb/RRS/config && rm -rf /data/adb/modules/lybfg_douyin_fix"
-  ```
+
+---
+
+## 7. 后续可推进方向（Backlog）
+
+1. **适配更多视频 / 直播 App**（如小红书、快手、腾讯视频、爱奇艺、虎牙/斗鱼等）：
+   - 先用纯观测调查（查 LYB 配置是否挂钩了 `libEGL.so`、查 `dumpsys SurfaceFlinger` 图层格式是 `RGBA_8888_UBWC` 还是 `VENUS_UBWC` 还是 `RGBX_8888`、查有没有离屏 Surface / 弹幕引擎 / 副屏冲突），再从 `main` 开 `feat/<app>-support` 分支开发。
+2. **跨机型 / 跨 Android 版本通用加固（适合对外公开发布）**：
+   - 在 `build_orig_trampoline` 和 `install_inline_hook` 拷贝前 16 字节前，做 ARM64 指令检查（检测是否含 `adr`/`adrp`/`b`/`bl`/`cbz`/`ldr literal` 等 PC 相对指令，发现则安全回退不崩溃）；
+   - 兼容 Dobby 4 字节短跳（`b imm26`）与 `x16` 跳板；
+   - 运行期自动探测 `Surface* <-> ANativeWindow*` 偏移量（而非硬编码 `+0x10`）以兼容不同 Android 大版本。
+3. **动态包名配置**：支持从 `/data/adb/lybfg_douyin_fix/packages.txt` 读取自定义目标包名与规则，减少改代码重编译成本。
