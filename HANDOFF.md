@@ -29,22 +29,83 @@
 | 模块包输出目录 | `F:\AI\Projects\Frame gen Fix\Releases\`（所有历史与新版模块 `.zip` 统一归档在此） |
 | GitHub 仓库 | `https://github.com/wnwnwd0223/lyb-frame-gen-douyin-fix` |
 | 当前分支与版本 | `main`（已合并 `feat/bilibili-support` 与 `feat/douyin-live`，tag `v1.2.0`，`versionCode=130`） |
-| 手机端模块状态 | 已通过 `ksud module install` 预刷 `v1.2.0` 至 `/data/adb/modules_update/lybfg_douyin_fix/`（当前运行 `v1.2.0-beta.3`，下次重启自动无缝升级为 `v1.2.0`） |
-| 测试设备 | `ee71926` / 红米 K100 Pro Max（`songyuan`，高通 `canoe`），Android 17，HyperOS `OS4.0.9.0`，屏幕 `1200x2608`（支持 `60/90/120/144/165/185 Hz`） |
-| Root / Zygisk | KernelSU (`32680`) + Zygisk Next `1.5.2 (864-a4a72ce-release)` + `hybrid_mount` |
-| 宿主补帧模块 | `lybfghook` `v0.6.4300_public`（`/data/adb/modules/lybfghook/zygisk/arm64-v8a.so`），配套 App `com.lybxlpsv.framegen` |
-| 刷新率控制 | `RRS` `1.4.9`（`/data/adb/RRS/config`、`/data/adb/RRS/AppList`） |
+| 手机端模块状态 | 已通过 `ksud module install` 预刷 `v1.2.0` 至 `/data/adb/modules_update/lybfg_douyin_fix/`（`arm64-v8a.so` 39736B，与运行中 active `39912B` 不同，下次重启自动切换生效） |
+| 测试设备 | `ee71926` / 红米 K100 Pro Max（`M098FE` / `songyuan`，SoC `SM8850` / `canoe`，`arm64-v8a`），Android 17 (SDK 37)，HyperOS `OS4.0.9.0.XGNCNXM`，屏幕 `1200x2608`（支持 `60/90/120/144/165/185 Hz`） |
+| Root / Zygisk | KernelSU (`32680`) + Zygisk Next `1.5.2 (864-a4a72ce-release)` + Hybrid Mount `6.2.6` (`602006999`) |
+| 宿主补帧模块 | `lybfghook` `v0.6.4300_public`（`fgappver=7`, `vulkan=2`；`/data/adb/modules/lybfghook/zygisk/arm64-v8a.so`），配套 App `com.lybxlpsv.framegen` `0.5.55` (`versionCode=8`) |
+| 刷新率控制 | `RRS`（全局/动态高刷）模块 `1.5.0` (`versionCode=150`)（配置文件头注释仍写 `1.4.9`，路径 `/data/adb/RRS/config`、`/data/adb/RRS/AppList`） |
 | 本机 ADB | `C:\Android\sdk\platform-tools\adb.exe`（不在默认 `PATH`，调用请用绝对路径） |
 | 本机 NDK | `C:\Android\sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin\`（`aarch64-linux-android30-clang++.cmd` / `llvm-readelf.exe` / `llvm-objdump.exe`） |
-| 手机备份路径 | `/data/local/tmp/lyb_diag_backup_20261212/` 与 `/data/local/tmp/lyb_bili_backup_20261222/` |
+| 手机备份路径 | `/data/local/tmp/lyb_bak_20261025/`、`/data/local/tmp/lyb_diag_backup_20261212/`、`/data/local/tmp/lyb_bili_backup_20261222/` |
 | LYB 配置文件 | `/data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3`（**严禁泄露/覆盖第 1 行 `key;`**） |
 
-当前手机 LYB 配置（非密钥行）：
+### 1.1 实机配置备份快照（采集时间：2026-12-22）
+
+> 以后更新 App、模块或重装后如果忘记原配置，直接对照这里在 **LYB FrameGen App UI / RRS WebUI** 里恢复即可（注意：LYB 配置不要用 shell 直接覆盖，请在 App UI 里改完点保存）。
+
+**已验证 App 版本清单：**
+
+| 应用 | 包名 | versionName | versionCode | 安装/最后更新 |
+| :--- | :--- | :--- | :--- | :--- |
+| 抖音 | `com.ss.android.ugc.aweme` | `41.0.0` | `410001` | `2026-12-08 16:58:37` |
+| 哔哩哔哩（官方） | `tv.danmaku.bili` | `7.14.1` | `7141100` | `2026-10-22 11:59:41` |
+| LYB FrameGen App | `com.lybxlpsv.framegen` | `0.5.55` | `8` | `2026-11-08 20:28:36` |
+| MX Player Pro | `com.mxtech.videoplayer.pro` | `3.2.1` | `2001003531` | — |
+| PureBilibili（备用/对照） | `com.android.purebilibili` | `0.12.8` | `660` | — |
+
+**LYB 主配置全文（第 1 行 `key;` 授权密钥已脱敏）：**
 ```text
+key;<REDACTED>
 global;screenrefresh=120.0
+com.mxtech.videoplayer.pro;method=0;debugui=1;a640q=10;a640b=7;framepace=-1000;vk_flight=3;libname=libmxvp.so;fgcount=-1
 com.ss.android.ugc.aweme;method=3;a640c=0;framepace=4;libname=libttmplayer.so;fgcount=3;fpslimit=30
 tv.danmaku.bili;method=3;debugui=13;a640c=0;libname=libchronos.so;fgcount=3;fpslimit=30
+com.android.purebilibili;method=3;debugui=13;libname=Vulkan;fgcount=-1
 ```
+
+**关键参数备忘（对照 LYB App UI 恢复）：**
+- **全局**：`screenrefresh=120.0`
+- **抖音 (`com.ss.android.ugc.aweme`)**：`method=3`、`a640c=0`、`framepace=4`、Game Lib = `libttmplayer.so`、`fgcount=3`、`fpslimit=30`、**OSD 关闭**（无 `debugui` 字段，用户刻意偏好）
+- **官方 B 站 (`tv.danmaku.bili`)**：`method=3`、`debugui=13`、`a640c=0`、Game Lib = **`(GL) libchronos.so`**（切勿选回 Vulkan）、`fgcount=3`、`fpslimit=30`
+- **MX Player Pro (`com.mxtech.videoplayer.pro`)**：`method=0`、`debugui=1`、`a640q=10`、`a640b=7`、`framepace=-1000`、`vk_flight=3`、`libname=libmxvp.so`、`fgcount=-1`
+- **PureBilibili (`com.android.purebilibili`)**：`method=3`、`debugui=13`、`libname=Vulkan`、`fgcount=-1`
+- **自定义预设**：`24 -> 144;fpslimit=24;fgcount=5`（其余预设名：`preset_30_120`、`preset_auto_uncapped_full`；语言：`simplified_cn`）
+
+**RRS 当前关键配置（`/data/adb/RRS/config`）：**
+```ini
+fps_cap=0
+bright_low=0
+anim_boost=cap
+bright_low_mode=lock
+bright_low_cap=185
+aod_fps=1
+log=0
+auto_gamelist=1
+smart_tiers=185
+smart_delays=1000,2000
+game_fps=top
+thp_report_rate_normal=480
+thp_report_rate_game=480
+sampling_node=/sys/class/touch/touch_dev/touch_thp_ic_cmd
+sampling_cmd=8 3007 %d 1
+```
+
+**RRS 应用名单（`/data/adb/RRS/AppList`）：**
+```text
+# 应用（单独刷新率）
+com.mubei.android 墓碑 game
+
+# 游戏（本机识别 / 手动加入）
+com.kiminonawa.HyperLight
+com.miHoYo.Yuanshen
+com.ss.android.ugc.aweme
+tv.danmaku.bili
+```
+
+**热开关与历史脚本状态（2026-12-22）：**
+- `/data/local/tmp/lybfg_*.off`：无（全部功能正常开启）
+- `/data/adb/service.d/99-fg-guard.sh.disabled`：已禁用（旧误判脚本，勿恢复）
+- 手机端其他已装模块清单（参考兼容性排查）：`Automatic_brick_rescue`、`RRS`、`Surfing`、`VibratSet`、`WorkSettingPro`、`adguardhome`、`art_time_based_gc`、`hanfy_sota`、`hybrid_mount`、`k100pm_audio_plus`、`ksu_sentinel`、`lybfg_douyin_fix`、`lybfghook`、`mubei`、`navflow`、`ram`、`scene_systemless`、`zygisk_lsposed`、`zygisksu`
 
 ---
 
