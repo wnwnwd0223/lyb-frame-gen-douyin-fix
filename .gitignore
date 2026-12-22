@@ -1,0 +1,7 @@
+# Build artifacts & archives (distributed via GitHub Releases)
+*.zip
+module/zygisk/*.so
+*.o
+*.bin
+*.png
+*.log

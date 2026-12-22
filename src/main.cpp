@@ -1,0 +1,534 @@
+#include <android/log.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <jni.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define LOG_TAG "LybFgFix"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+// Minimal EGL types
+typedef void *EGLDisplay;
+typedef void *EGLConfig;
+typedef void *EGLSurface;
+typedef void *EGLContext;
+typedef unsigned int EGLBoolean;
+typedef int32_t EGLint;
+#define EGL_NO_SURFACE ((EGLSurface)0)
+#define EGL_WIDTH 0x3057
+#define EGL_HEIGHT 0x3056
+
+// Android ANativeWindow query constants (stable ABI)
+#define NW_WIDTH 0
+#define NW_HEIGHT 1
+#define NW_FORMAT 2
+#define NW_DEFAULT_WIDTH 6
+#define NW_DEFAULT_HEIGHT 7
+#define NW_CONSUMER_USAGE_BITS 10
+#define GRALLOC_USAGE_HW_COMPOSER 0x00000800
+
+// Standard Zygisk API v4 structures (matches official zygisk.hpp)
+struct AppSpecializeArgs {
+    jint *uid;
+    jint *gid;
+    jintArray *gids;
+    jint *runtime_flags;
+    jobjectArray *rlimits;
+    jint *mount_external;
+    jstring *se_info;
+    jstring *nice_name;
+    jstring *instruction_set;
+    jstring *app_data_dir;
+};
+
+struct ApiTable {
+    void *impl;
+    bool (*registerModule)(ApiTable *table, struct module_abi *module);
+};
+
+struct module_abi {
+    long api_version;
+    void *impl;
+    void (*preAppSpecialize)(void *impl, AppSpecializeArgs *args);
+    void (*postAppSpecialize)(void *impl, const AppSpecializeArgs *args);
+    void (*preServerSpecialize)(void *impl, void *args);
+    void (*postServerSpecialize)(void *impl, const void *args);
+};
+
+static JNIEnv *g_env = nullptr;
+static bool g_is_douyin = false;
+
+// Function pointer typedefs
+using FnCreateWindowSurface = EGLSurface (*)(EGLDisplay, EGLConfig, void *, const EGLint *);
+using FnDestroySurface = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using FnMakeCurrent = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+using FnSwapBuffers = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using FnQuerySurface = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *);
+
+static FnCreateWindowSurface g_orig_create = nullptr;
+static FnDestroySurface g_orig_destroy = nullptr;
+static FnMakeCurrent g_orig_make_current = nullptr;
+static FnSwapBuffers g_orig_swap = nullptr;
+static FnQuerySurface g_egl_query_surface = nullptr;
+
+static FnCreateWindowSurface g_lyb_create = nullptr;
+static FnDestroySurface g_lyb_destroy = nullptr;
+static FnMakeCurrent g_lyb_make_current = nullptr;
+static FnSwapBuffers g_lyb_swap = nullptr;
+
+static uint8_t *g_tramp_pool = nullptr;
+static size_t g_tramp_used = 0;
+
+struct SurfRecord {
+    bool used;
+    EGLSurface surf;
+    void *win;
+    int w;
+    int h;
+    int def_w;
+    int def_h;
+    int fmt;
+    int usage;
+    bool is_composer;
+    bool bypass_lyb;
+    uint64_t swap_cnt;
+    uint64_t create_seq;
+};
+
+static constexpr int MAX_SURFS = 128;
+static SurfRecord g_surfs[MAX_SURFS];
+static pthread_mutex_t g_surf_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_create_seq = 0;
+static EGLSurface g_latest_composer_surf = EGL_NO_SURFACE;
+static thread_local int t_in_lyb_swap = 0;
+
+static int read_mode() {
+    struct stat st;
+    if (stat("/data/local/tmp/lybfg_fix.off", &st) == 0) {
+        return -1; // disabled -> pure passthrough to lyb
+    }
+    int fd = open("/data/local/tmp/lybfg_fix.mode", O_RDONLY);
+    if (fd < 0) return 1; // default mode=1: bypass offscreen (!HW_COMPOSER) and small surfaces
+    char buf[16] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 1;
+    return atoi(buf);
+}
+
+static bool query_anw(void *win, int what, int *out) {
+    if (!win || !out) return false;
+    // Verified on device /system/lib64/libandroid.so <ANativeWindow_getWidth>:
+    // ldr x8, [x0, #0x90] -> int (*query)(const ANativeWindow*, int, int*)
+    using QueryFn = int (*)(const void *, int, int *);
+    QueryFn fn = *(QueryFn *)((const uint8_t *)win + 0x90);
+    if (!fn) return false;
+    int val = 0;
+    int rc = fn(win, what, &val);
+    if (rc != 0) return false;
+    *out = val;
+    return true;
+}
+
+static const char *caller_so_name(void *ret_addr) {
+    Dl_info info{};
+    if (dladdr(ret_addr, &info) && info.dli_fname) {
+        const char *slash = strrchr(info.dli_fname, '/');
+        return slash ? slash + 1 : info.dli_fname;
+    }
+    return "unknown";
+}
+
+static SurfRecord *find_surf_locked(EGLSurface s) {
+    for (int i = 0; i < MAX_SURFS; i++) {
+        if (g_surfs[i].used && g_surfs[i].surf == s) return &g_surfs[i];
+    }
+    return nullptr;
+}
+
+static SurfRecord *alloc_surf_locked(EGLSurface s) {
+    SurfRecord *old = find_surf_locked(s);
+    if (old) return old;
+    for (int i = 0; i < MAX_SURFS; i++) {
+        if (!g_surfs[i].used) {
+            memset(&g_surfs[i], 0, sizeof(g_surfs[i]));
+            g_surfs[i].used = true;
+            g_surfs[i].surf = s;
+            return &g_surfs[i];
+        }
+    }
+    // Evict oldest
+    int oldest = 0;
+    for (int i = 1; i < MAX_SURFS; i++) {
+        if (g_surfs[i].create_seq < g_surfs[oldest].create_seq) oldest = i;
+    }
+    memset(&g_surfs[oldest], 0, sizeof(g_surfs[oldest]));
+    g_surfs[oldest].used = true;
+    g_surfs[oldest].surf = s;
+    return &g_surfs[oldest];
+}
+
+static EGLSurface route_create_window_surface(EGLDisplay dpy, EGLConfig cfg, void *win, const EGLint *attribs) {
+    void *ret_addr = __builtin_return_address(0);
+    int mode = read_mode();
+    if (mode < 0 || !g_orig_create || !g_lyb_create) {
+        return g_lyb_create ? g_lyb_create(dpy, cfg, win, attribs) : g_orig_create(dpy, cfg, win, attribs);
+    }
+
+    int w = -1, h = -1, dw = -1, dh = -1, fmt = -1, usage = 0;
+    query_anw(win, NW_WIDTH, &w);
+    query_anw(win, NW_HEIGHT, &h);
+    query_anw(win, NW_DEFAULT_WIDTH, &dw);
+    query_anw(win, NW_DEFAULT_HEIGHT, &dh);
+    query_anw(win, NW_FORMAT, &fmt);
+    query_anw(win, NW_CONSUMER_USAGE_BITS, &usage);
+
+    bool is_composer = (usage & GRALLOC_USAGE_HW_COMPOSER) != 0;
+    bool is_small = (w > 0 && w < 320) || (h > 0 && h < 320);
+    bool bypass = false;
+    if (mode >= 1) {
+        if (!is_composer || is_small) {
+            bypass = true;
+        }
+    }
+    if (mode == 3 && !bypass && dw > 0 && dh > 0 && (w != dw || h != dh)) {
+        bypass = true;
+    }
+
+    EGLSurface surf = bypass
+        ? g_orig_create(dpy, cfg, win, attribs)
+        : g_lyb_create(dpy, cfg, win, attribs);
+
+    if (surf != EGL_NO_SURFACE) {
+        pthread_mutex_lock(&g_surf_lock);
+        SurfRecord *rec = alloc_surf_locked(surf);
+        rec->win = win;
+        rec->w = w;
+        rec->h = h;
+        rec->def_w = dw;
+        rec->def_h = dh;
+        rec->fmt = fmt;
+        rec->usage = usage;
+        rec->is_composer = is_composer;
+        rec->bypass_lyb = bypass;
+        rec->swap_cnt = 0;
+        rec->create_seq = ++g_create_seq;
+        if (is_composer && !is_small) {
+            g_latest_composer_surf = surf;
+        }
+        pthread_mutex_unlock(&g_surf_lock);
+    }
+
+    LOGI("CREATE surf=%p win=%p %dx%d(def %dx%d) fmt=%d usage=0x%x composer=%d bypass=%d mode=%d caller=%s",
+         surf, win, w, h, dw, dh, fmt, usage, is_composer ? 1 : 0, bypass ? 1 : 0, mode, caller_so_name(ret_addr));
+    return surf;
+}
+
+static EGLBoolean route_destroy_surface(EGLDisplay dpy, EGLSurface surf) {
+    bool bypass = false;
+    pthread_mutex_lock(&g_surf_lock);
+    SurfRecord *rec = find_surf_locked(surf);
+    if (rec) {
+        bypass = rec->bypass_lyb;
+        LOGI("DESTROY surf=%p %dx%d composer=%d bypass=%d swaps=%llu",
+             surf, rec->w, rec->h, rec->is_composer ? 1 : 0, bypass ? 1 : 0,
+             (unsigned long long)rec->swap_cnt);
+        rec->used = false;
+        if (g_latest_composer_surf == surf) {
+            g_latest_composer_surf = EGL_NO_SURFACE;
+        }
+    }
+    pthread_mutex_unlock(&g_surf_lock);
+
+    if (bypass && g_orig_destroy) {
+        return g_orig_destroy(dpy, surf);
+    }
+    return g_lyb_destroy ? g_lyb_destroy(dpy, surf) : g_orig_destroy(dpy, surf);
+}
+
+static EGLBoolean route_make_current(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+    int mode = read_mode();
+    if (mode >= 1 && draw != EGL_NO_SURFACE) {
+        bool bypass = false;
+        pthread_mutex_lock(&g_surf_lock);
+        SurfRecord *rec = find_surf_locked(draw);
+        if (rec) bypass = rec->bypass_lyb;
+        pthread_mutex_unlock(&g_surf_lock);
+        if (bypass && g_orig_make_current) {
+            return g_orig_make_current(dpy, draw, read, ctx);
+        }
+    }
+    return g_lyb_make_current ? g_lyb_make_current(dpy, draw, read, ctx) : g_orig_make_current(dpy, draw, read, ctx);
+}
+
+static EGLBoolean route_swap_buffers(EGLDisplay dpy, EGLSurface surf) {
+    void *ret_addr = __builtin_return_address(0);
+    int mode = read_mode();
+
+    // Hard re-entrancy guard: never allow nested lyb_swap on same thread
+    if (t_in_lyb_swap > 0) {
+        static int reent_logs = 0;
+        if (reent_logs < 20) {
+            reent_logs++;
+            LOGI("REENTRANT_SWAP bypassed surf=%p depth=%d caller=%s", surf, t_in_lyb_swap, caller_so_name(ret_addr));
+        }
+        return g_orig_swap(dpy, surf);
+    }
+
+    bool bypass = false;
+    bool known = false;
+    bool is_composer = true;
+    uint64_t cnt = 0;
+    int rw = -1, rh = -1;
+
+    pthread_mutex_lock(&g_surf_lock);
+    SurfRecord *rec = find_surf_locked(surf);
+    if (rec) {
+        known = true;
+        bypass = rec->bypass_lyb;
+        is_composer = rec->is_composer;
+        cnt = ++rec->swap_cnt;
+        rw = rec->w;
+        rh = rec->h;
+        if (mode == 2 && is_composer && g_latest_composer_surf != EGL_NO_SURFACE && surf != g_latest_composer_surf) {
+            bypass = true;
+        }
+    }
+    pthread_mutex_unlock(&g_surf_lock);
+
+    if (mode < 0) {
+        bypass = false;
+    }
+
+    if (cnt == 1 || cnt == 60 || !known) {
+        EGLint qw = -1, qh = -1;
+        if (g_egl_query_surface) {
+            g_egl_query_surface(dpy, surf, EGL_WIDTH, &qw);
+            g_egl_query_surface(dpy, surf, EGL_HEIGHT, &qh);
+        }
+        static int unk_logs = 0;
+        if (known || unk_logs < 30) {
+            if (!known) unk_logs++;
+            LOGI("SWAP#%llu surf=%p known=%d q=%dx%d rec=%dx%d composer=%d bypass=%d mode=%d caller=%s",
+                 (unsigned long long)cnt, surf, known ? 1 : 0, qw, qh, rw, rh,
+                 is_composer ? 1 : 0, bypass ? 1 : 0, mode, caller_so_name(ret_addr));
+        }
+    }
+
+    if (bypass && g_orig_swap) {
+        return g_orig_swap(dpy, surf);
+    }
+
+    t_in_lyb_swap++;
+    EGLBoolean res = g_lyb_swap ? g_lyb_swap(dpy, surf) : g_orig_swap(dpy, surf);
+    t_in_lyb_swap--;
+    return res;
+}
+
+// Read original 16 prologue bytes directly from /system/lib64/libEGL.so ELF on disk
+static bool read_orig_16_from_elf(const char *path, uintptr_t vaddr_off, uint8_t out16[16]) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+
+    Elf64_Ehdr ehdr{};
+    if (pread(fd, &ehdr, sizeof(ehdr), 0) != sizeof(ehdr)) {
+        close(fd);
+        return false;
+    }
+    bool ok = false;
+    for (int i = 0; i < ehdr.e_phnum; i++) {
+        Elf64_Phdr ph{};
+        if (pread(fd, &ph, sizeof(ph), ehdr.e_phoff + (off_t)i * ehdr.e_phentsize) != sizeof(ph)) break;
+        if (ph.p_type == PT_LOAD && vaddr_off >= ph.p_vaddr && vaddr_off + 16 <= ph.p_vaddr + ph.p_filesz) {
+            off_t file_off = (off_t)(ph.p_offset + (vaddr_off - ph.p_vaddr));
+            if (pread(fd, out16, 16, file_off) == 16) {
+                ok = true;
+            }
+            break;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+// Build trampoline executing original 16 bytes then jumping to fn + 16
+static void *build_orig_trampoline(void *fn_addr, const char *elf_path, uintptr_t lib_base) {
+    if (!g_tramp_pool) {
+        g_tramp_pool = (uint8_t *)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (g_tramp_pool == MAP_FAILED) {
+            g_tramp_pool = nullptr;
+            return nullptr;
+        }
+    }
+    if (g_tramp_used + 32 > 4096) return nullptr;
+
+    uint8_t orig16[16];
+    uintptr_t off = (uintptr_t)fn_addr - lib_base;
+    if (!read_orig_16_from_elf(elf_path, off, orig16)) {
+        // Fallback: copy from memory if not yet hooked by Dobby (0x58000051)
+        uint32_t first = *(uint32_t *)fn_addr;
+        if (first == 0x58000051u) return nullptr;
+        memcpy(orig16, fn_addr, 16);
+    }
+
+    uint8_t *slot = g_tramp_pool + g_tramp_used;
+    g_tramp_used += 32;
+
+    memcpy(slot, orig16, 16);
+    // ldr x16, #8; br x16; .quad (fn_addr + 16)
+    uint32_t insn_ldr = 0x58000050u; // ldr x16, .+8
+    uint32_t insn_br  = 0xd61f0200u; // br x16
+    uint64_t cont = (uint64_t)((uintptr_t)fn_addr + 16);
+    memcpy(slot + 16, &insn_ldr, 4);
+    memcpy(slot + 20, &insn_br, 4);
+    memcpy(slot + 24, &cont, 8);
+    __builtin___clear_cache((char *)slot, (char *)(slot + 32));
+    return slot;
+}
+
+// Atomically hijack the 8-byte target pointer inside lybfghook's Dobby jump stub:
+//   +0: 58000051  ldr x17, #8
+//   +4: d61f0220  br x17
+//   +8: <8-byte target address>
+static bool hijack_lyb_slot(void *fn_addr, void *router_fn, void **out_lyb_target, const char *name) {
+    uint32_t i0 = *(volatile uint32_t *)fn_addr;
+    uint32_t i1 = *(volatile uint32_t *)((uint8_t *)fn_addr + 4);
+    if (i0 != 0x58000051u || i1 != 0xd61f0220u) {
+        return false; // lybfghook has not hooked this function yet
+    }
+    uint64_t cur_target = *(volatile uint64_t *)((uint8_t *)fn_addr + 8);
+    if (cur_target == (uint64_t)router_fn) {
+        return true; // already hijacked by us
+    }
+    *out_lyb_target = (void *)cur_target;
+
+    long pagesz = sysconf(_SC_PAGESIZE);
+    uintptr_t pstart = ((uintptr_t)fn_addr + 8) & ~(uintptr_t)(pagesz - 1);
+    uintptr_t pend = (((uintptr_t)fn_addr + 16) + (uintptr_t)pagesz - 1) & ~(uintptr_t)(pagesz - 1);
+    if (mprotect((void *)pstart, pend - pstart, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGE("mprotect RWX failed for %s: %s", name, strerror(errno));
+        return false;
+    }
+    *(volatile uint64_t *)((uint8_t *)fn_addr + 8) = (uint64_t)router_fn;
+    __builtin___clear_cache((char *)fn_addr, (char *)((uint8_t *)fn_addr + 16));
+    mprotect((void *)pstart, pend - pstart, PROT_READ | PROT_EXEC);
+    LOGI("HIJACKED %s @ %p: lyb=%p -> router=%p", name, fn_addr, *out_lyb_target, router_fn);
+    return true;
+}
+
+static void *monitor_thread(void *) {
+    LOGI("monitor_thread started in pid=%d", getpid());
+
+    void *libegl = nullptr;
+    for (int i = 0; i < 100 && !libegl; i++) {
+        libegl = dlopen("libEGL.so", RTLD_NOLOAD | RTLD_NOW);
+        if (!libegl) usleep(100000);
+    }
+    if (!libegl) {
+        libegl = dlopen("/system/lib64/libEGL.so", RTLD_NOW);
+    }
+    if (!libegl) {
+        LOGE("failed to open libEGL.so");
+        return nullptr;
+    }
+
+    void *p_create  = dlsym(libegl, "eglCreateWindowSurface");
+    void *p_destroy = dlsym(libegl, "eglDestroySurface");
+    void *p_makecur = dlsym(libegl, "eglMakeCurrent");
+    void *p_swap    = dlsym(libegl, "eglSwapBuffers");
+    g_egl_query_surface = (FnQuerySurface)dlsym(libegl, "eglQuerySurface");
+
+    if (!p_create || !p_destroy || !p_makecur || !p_swap) {
+        LOGE("missing EGL symbols");
+        return nullptr;
+    }
+
+    Dl_info dli{};
+    if (!dladdr(p_swap, &dli) || !dli.dli_fname || !dli.dli_fbase) {
+        LOGE("dladdr failed for eglSwapBuffers");
+        return nullptr;
+    }
+    const char *egl_path = dli.dli_fname;
+    uintptr_t egl_base = (uintptr_t)dli.dli_fbase;
+    LOGI("libEGL resolved: %s base=%p", egl_path, (void *)egl_base);
+
+    g_orig_create       = (FnCreateWindowSurface)build_orig_trampoline(p_create,  egl_path, egl_base);
+    g_orig_destroy      = (FnDestroySurface)     build_orig_trampoline(p_destroy, egl_path, egl_base);
+    g_orig_make_current = (FnMakeCurrent)        build_orig_trampoline(p_makecur, egl_path, egl_base);
+    g_orig_swap         = (FnSwapBuffers)        build_orig_trampoline(p_swap,    egl_path, egl_base);
+
+    if (!g_orig_create || !g_orig_destroy || !g_orig_make_current || !g_orig_swap) {
+        LOGE("failed to build original trampolines");
+        return nullptr;
+    }
+    LOGI("original trampolines built successfully");
+
+    // Wait for lybfghook to patch libEGL.so, then hijack and keep watching
+    bool h_create = false, h_destroy = false, h_makecur = false, h_swap = false;
+    while (true) {
+        h_create  = hijack_lyb_slot(p_create,  (void *)route_create_window_surface, (void **)&g_lyb_create,       "eglCreateWindowSurface");
+        h_destroy = hijack_lyb_slot(p_destroy, (void *)route_destroy_surface,       (void **)&g_lyb_destroy,      "eglDestroySurface");
+        h_makecur = hijack_lyb_slot(p_makecur, (void *)route_make_current,          (void **)&g_lyb_make_current, "eglMakeCurrent");
+        h_swap    = hijack_lyb_slot(p_swap,    (void *)route_swap_buffers,          (void **)&g_lyb_swap,         "eglSwapBuffers");
+
+        if (h_create && h_destroy && h_makecur && h_swap) {
+            usleep(2000000); // re-verify every 2s in case lybfghook re-patches
+        } else {
+            usleep(20000);   // 20ms poll until lybfghook activates
+        }
+    }
+    return nullptr;
+}
+
+static void on_pre_app(void *, AppSpecializeArgs *args) {
+    g_is_douyin = false;
+    if (!g_env || !args || !args->nice_name || !(*args->nice_name)) return;
+    const char *name = g_env->GetStringUTFChars(*args->nice_name, nullptr);
+    if (name) {
+        if (strcmp(name, "com.ss.android.ugc.aweme") == 0) {
+            g_is_douyin = true;
+            LOGI("preAppSpecialize matched target: %s", name);
+        }
+        g_env->ReleaseStringUTFChars(*args->nice_name, name);
+    }
+}
+
+static void on_pre_server(void *, void *) {}
+static void on_post_server(void *, const void *) {}
+
+static void on_post_app(void *, const AppSpecializeArgs *) {
+    if (!g_is_douyin) return;
+
+    pthread_t tid;
+    if (pthread_create(&tid, nullptr, monitor_thread, nullptr) == 0) {
+        pthread_detach(tid);
+    }
+}
+
+static module_abi g_abi = {
+    .api_version = 4,
+    .impl = nullptr,
+    .preAppSpecialize = on_pre_app,
+    .postAppSpecialize = on_post_app,
+    .preServerSpecialize = on_pre_server,
+    .postServerSpecialize = on_post_server,
+};
+
+extern "C" [[gnu::visibility("default")]] void zygisk_module_entry(ApiTable *table, JNIEnv *env) {
+    g_env = env;
+    if (!table || !table->registerModule) return;
+    g_abi.impl = table;
+    table->registerModule(table, &g_abi);
+}
