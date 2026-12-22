@@ -17,6 +17,7 @@
    - **B 站非视频界面与弹幕必须保持 `185Hz`**（不要把 B 站降锁到 120Hz），视频主体补帧到 **120fps** 是用户期望的效果。
 6. **分支开发习惯**：以后每适配一个新 App 或大功能，先从 `main` 拉新分支开发（例如 `feat/xxx-support`），真机验收无误后再合并回 `main` 并打 tag 推送，保持 `main` 随时可用。
 7. **手机模块安全底线**：严禁动系统分区、高危开机脚本或清数据；保留手机备份与秒级热开关；严禁覆盖或外泄 LYB 配置文件首行 `key;` 授权密钥。
+8. **模块刷机包存放规范**：本项目所有编译打包产出的模块 `.zip`（含正式版与 beta 测试版）**统一存放在 `F:\AI\Projects\Frame gen Fix\Releases\`**（`build_and_pack.ps1` 已自动输出至该目录，`.gitignore` 自动忽略 `*.zip` 不入库）。
 
 ---
 
@@ -25,6 +26,7 @@
 | 项目 | 当前值 / 路径 |
 | :--- | :--- |
 | 项目根目录 | `F:\AI\Projects\Frame gen Fix` |
+| 模块包输出目录 | `F:\AI\Projects\Frame gen Fix\Releases\`（所有历史与新版模块 `.zip` 统一归档在此） |
 | GitHub 仓库 | `https://github.com/wnwnwd0223/lyb-frame-gen-douyin-fix` |
 | 当前分支与版本 | `main`（已合并 `feat/bilibili-support` 与 `feat/douyin-live`，tag `v1.2.0`，`versionCode=130`） |
 | 手机端模块状态 | 已通过 `ksud module install` 预刷 `v1.2.0` 至 `/data/adb/modules_update/lybfg_douyin_fix/`（当前运行 `v1.2.0-beta.3`，下次重启自动无缝升级为 `v1.2.0`） |
@@ -52,7 +54,8 @@ tv.danmaku.bili;method=3;debugui=13;a640c=0;libname=libchronos.so;fgcount=3;fpsl
 F:\AI\Projects\Frame gen Fix\
 ├── README.md                  # 面向用户的中文安装与配置说明
 ├── HANDOFF.md                 # 本交接文档（跨会话核心上下文）
-├── build_and_pack.ps1         # 一键编译 arm64-v8a.so（-nostdlib++）、ELF 校验、自动按 module.prop 版本打包 zip
+├── build_and_pack.ps1         # 一键编译 arm64-v8a.so（-nostdlib++）、ELF 校验、自动输出 zip 到 Releases\
+├── Releases\                  # 统一存放所有编译好的模块刷机包 .zip（被 .gitignore 忽略）
 ├── verify_douyin.sh           # 抖音连刷帧率与日志验收脚本
 ├── src/
 │   ├── main.cpp               # Zygisk API v4 入口 + libEGL.so 4 槽位路由 + 离屏/弹幕过滤 + 单主视频互斥护栏
@@ -134,7 +137,7 @@ F:\AI\Projects\Frame gen Fix\
 - **刷入测试机（需随后重启生效）**：
   ```powershell
   $adb = 'C:\Android\sdk\platform-tools\adb.exe'
-  & $adb push 'F:\AI\Projects\Frame gen Fix\LYBFGVideoGuard_lybfg_douyin_fix_v1.2.0.zip' /data/local/tmp/lybfg.zip
+  & $adb push 'F:\AI\Projects\Frame gen Fix\Releases\LYBFGVideoGuard_lybfg_douyin_fix_v1.2.0.zip' /data/local/tmp/lybfg.zip
   @'
   ksud module install /data/local/tmp/lybfg.zip
   '@ | & $adb shell su

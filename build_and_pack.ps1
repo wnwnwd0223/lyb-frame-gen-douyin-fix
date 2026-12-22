@@ -11,9 +11,11 @@ $outSo = Join-Path $mod "zygisk\arm64-v8a.so"
 $propText = Get-Content (Join-Path $mod "module.prop") -Raw
 $verMatch = [regex]::Match($propText, '(?m)^version=(.+)$')
 $ver = if ($verMatch.Success) { $verMatch.Groups[1].Value.Trim() } else { "v1.1.0-beta.1" }
-$outZip = Join-Path $root "LYBFGVideoGuard_lybfg_douyin_fix_$ver.zip"
+$releaseDir = Join-Path $root "Releases"
+$outZip = Join-Path $releaseDir "LYBFGVideoGuard_lybfg_douyin_fix_$ver.zip"
 
 New-Item -ItemType Directory -Force -Path (Join-Path $mod "zygisk") | Out-Null
+New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
 Write-Host "[1/3] Compiling arm64-v8a.so..."
 & $clangxx -O2 -shared -fPIC -std=c++17 -fno-exceptions -fno-rtti -nostdlib++ `

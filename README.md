@@ -99,7 +99,7 @@ su -c "logcat -d -b all | grep LybFgFix | tail -n 40"
 powershell -ExecutionPolicy Bypass -File .\build_and_pack.ps1
 ```
 
-脚本会自动使用 `-nostdlib++` 编译 `arm64-v8a.so`，自动校验 ELF `NEEDED`（不含 `libc++_shared.so`）与 `zygisk_module_entry` 导出符号，并按 `module/module.prop` 版本号打包生成标准刷机 zip。
+脚本会自动使用 `-nostdlib++` 编译 `arm64-v8a.so`，自动校验 ELF `NEEDED`（不含 `libc++_shared.so`）与 `zygisk_module_entry` 导出符号，并按 `module/module.prop` 版本号打包输出至 `Releases/` 目录。
 
 ---
 
