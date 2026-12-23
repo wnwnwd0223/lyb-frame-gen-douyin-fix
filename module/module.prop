@@ -1,6 +1,6 @@
 id=lybfg_douyin_fix
 name=LYB FG Video Guard
-version=v1.2.0
-versionCode=130
+version=v1.3.0
+versionCode=140
 author=antigravity
-description=Prevents double framegen, split-screen stalls, and danmaku interference on Douyin & Bilibili, plus HW MediaCodec & SW ByteVC2 bridges for Douyin Live. Toggle off: touch /data/local/tmp/lybfg_fix.off, lybfg_live.off, or lybfg_sw.off
+description=Prevents double framegen, split-screen stalls, and danmaku interference on Douyin & Bilibili, plus HW MediaCodec & SW ByteVC2 bridges for Douyin Live and Telegram fullscreen video. Toggle off: touch /data/local/tmp/lybfg_fix.off, lybfg_live.off, lybfg_sw.off, or lybfg_tg.off

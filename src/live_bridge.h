@@ -332,10 +332,14 @@ static bool query_anw_int(void *win, int what, int *out) {
     return true;
 }
 
+static bool g_allow_late_setsurf_bridge = false;
+static bool g_check_tg_off = false;
+
 static bool is_live_bridge_enabled() {
     struct stat st;
     if (stat("/data/local/tmp/lybfg_fix.off", &st) == 0) return false;
     if (stat("/data/local/tmp/lybfg_live.off", &st) == 0) return false;
+    if (g_check_tg_off && stat("/data/local/tmp/lybfg_tg.off", &st) == 0) return false;
     return true;
 }
 
@@ -370,13 +374,15 @@ struct Bridge {
     pthread_t gl_tid{};
 };
 
-static void on_image_available_cb(void *ctx, AImageReader *) {
-    auto *b = reinterpret_cast<Bridge *>(ctx);
-    if (!b) return;
-    pthread_mutex_lock(&b->lock);
-    b->pending_frames++;
-    pthread_cond_signal(&b->cond);
-    pthread_mutex_unlock(&b->lock);
+static void wait_cond_ms(pthread_cond_t *cond, pthread_mutex_t *lock, long ms) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += ms * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+    }
+    pthread_cond_timedwait(cond, lock, &ts);
 }
 
 static void *bridge_gl_thread(void *arg) {
@@ -481,12 +487,20 @@ static void *bridge_gl_thread(void *arg) {
     };
 
     int last_geom_w = 0, last_geom_h = 0;
+    int idle_polls = 0;
     LB_LOGI("LiveBridge: GL worker ready codec=%p win=%p surf=%p", b->codec, cur_win, surf);
 
+    // Poll-based frame acquisition (avoids AImageReader_setImageListener cross-DSO
+    // callback which crashes Android 17 libmediandk's __cfi_slowpath on Zygisk mmap)
     while (true) {
         pthread_mutex_lock(&b->lock);
-        while (!b->stop_flag && !b->surface_changed && b->pending_frames <= 0) {
-            pthread_cond_wait(&b->cond, &b->lock);
+        if (!b->stop_flag && !b->surface_changed) {
+            if (surf == kNoSurface) {
+                wait_cond_ms(&b->cond, &b->lock, 8);
+            } else if (idle_polls > 0) {
+                long wait_ms = (idle_polls > 40) ? 8 : 3;
+                wait_cond_ms(&b->cond, &b->lock, wait_ms);
+            }
         }
         bool do_stop = b->stop_flag;
         bool do_swap_win = b->surface_changed;
@@ -496,7 +510,6 @@ static void *bridge_gl_thread(void *arg) {
             b->pending_win = nullptr;
             b->surface_changed = false;
         }
-        if (b->pending_frames > 0) b->pending_frames = 0;
         pthread_mutex_unlock(&b->lock);
 
         if (do_stop) break;
@@ -539,8 +552,10 @@ static void *bridge_gl_thread(void *arg) {
         }
         if (rc != 0 || !img) {
             if (acq_fence >= 0) close(acq_fence);
+            if (idle_polls < 1000) idle_polls++;
             continue;
         }
+        idle_polls = 0;
 
         // Wait for decoder fence before GPU samples AHardwareBuffer
         if (acq_fence >= 0) {
@@ -686,9 +701,6 @@ static void *bridge_gl_thread(void *arg) {
 
 static void destroy_bridge(Bridge *b) {
     if (!b) return;
-    if (b->reader && g_api.ir_set_listener) {
-        g_api.ir_set_listener(b->reader, nullptr);
-    }
     pthread_mutex_lock(&b->lock);
     b->stop_flag = true;
     ANativeWindow *pwin = b->pending_win;
@@ -742,9 +754,6 @@ static Bridge *create_bridge(void *codec, ANativeWindow *real_win) {
 
     g_api.nw_acquire(real_win);
     b->real_win = real_win;
-
-    AImageReader_ImageListener listener{b, on_image_available_cb};
-    g_api.ir_set_listener(reader, &listener);
 
     if (pthread_create(&b->gl_tid, nullptr, bridge_gl_thread, b) != 0) {
         LB_LOGE("LiveBridge: pthread_create failed");
@@ -893,6 +902,35 @@ static int32_t hook_mc_set_surface(void *self, const void *surface_sp) {
         }
     }
     pthread_mutex_unlock(&g_bridge_lock);
+
+    // Late-attach path (e.g. Telegram ExoPlayer configures with a dummy SurfaceTexture,
+    // then calls setSurface(SurfaceView) once playback starts)
+    if (!b && g_allow_late_setsurf_bridge && new_win && is_live_bridge_enabled()) {
+        int w = -1, h = -1, usage = 0;
+        if (is_direct_screen_surface(new_win, &w, &h, &usage)) {
+            Bridge *nb = create_bridge(self, new_win);
+            if (nb) {
+                if (!attach_bridge(nb)) {
+                    LB_LOGE("MC_SETSURF late bridge table full!");
+                    destroy_bridge(nb);
+                    return g_orig_mc_set_surface(self, surface_sp);
+                }
+                void *proxy_sp = anw_to_surface(nb->proxy_win);
+                int32_t rc = g_orig_mc_set_surface(self, &proxy_sp);
+                if (rc == 0) {
+                    LB_LOGI("MC_SETSURF LATE BRIDGE ACTIVE codec=%p real_win=%p -> proxy_win=%p %dx%d usage=0x%x",
+                            self, new_win, nb->proxy_win, w, h, usage);
+                    return 0;
+                }
+                LB_LOGE("MC_SETSURF late proxy setSurface failed rc=%d, falling back", rc);
+                detach_bridge(self);
+                destroy_bridge(nb);
+            }
+        } else {
+            LB_LOGI("MC_SETSURF skip non-screen codec=%p win=%p %dx%d usage=0x%x",
+                    self, new_win, w, h, usage);
+        }
+    }
 
     Bridge *old = detach_bridge(self);
     int32_t rc = g_orig_mc_set_surface(self, surface_sp);

@@ -74,6 +74,7 @@ enum TargetApp {
     APP_DOUYIN = 1,
     APP_BILI_MAIN = 2,
     APP_BILI_IJK = 3,
+    APP_TELEGRAM = 4,
 };
 
 static JNIEnv *g_env = nullptr;
@@ -151,6 +152,9 @@ static int read_mode() {
     struct stat st;
     if (stat("/data/local/tmp/lybfg_fix.off", &st) == 0) {
         return -1; // disabled -> pure passthrough to lyb
+    }
+    if (g_target_app == APP_TELEGRAM && stat("/data/local/tmp/lybfg_tg.off", &st) == 0) {
+        return -1; // Telegram-specific kill switch
     }
     int fd = open("/data/local/tmp/lybfg_fix.mode", O_RDONLY);
     if (fd < 0) return 1; // default mode=1: bypass offscreen (!HW_COMPOSER) and small surfaces
@@ -632,6 +636,12 @@ static void *monitor_thread(void *) {
                 if (!sw_hooks_installed) {
                     sw_hooks_installed = sw_bridge::install_hooks();
                 }
+            } else if (g_target_app == APP_TELEGRAM) {
+                if (!live_hooks_installed) {
+                    live_bridge::g_allow_late_setsurf_bridge = true;
+                    live_bridge::g_check_tg_off = true;
+                    live_hooks_installed = live_bridge::install_hooks();
+                }
             }
             usleep(2000000); // re-verify every 2s in case lybfghook re-patches
         } else {
@@ -652,6 +662,8 @@ static void on_pre_app(void *, AppSpecializeArgs *args) {
             g_target_app = APP_BILI_MAIN;
         } else if (strcmp(name, "tv.danmaku.bili:ijkservice") == 0) {
             g_target_app = APP_BILI_IJK;
+        } else if (strcmp(name, "org.telegram.messenger") == 0) {
+            g_target_app = APP_TELEGRAM;
         }
         if (g_target_app != APP_NONE) {
             LOGI("preAppSpecialize matched target: %s (app=%d)", name, (int)g_target_app);

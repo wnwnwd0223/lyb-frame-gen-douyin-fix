@@ -1,6 +1,6 @@
 # LYB FG Video Guard (`lybfg_douyin_fix`)
 
-配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.2.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）**，解决视频补帧场景下的核心痛点：
+配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.3.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）+ 官方 Telegram（全屏视频）**，解决视频补帧场景下的核心痛点：
 
 - **抖音短视频（`com.ss.android.ugc.aweme`）**：消除离屏 `SurfaceTexture` 引发的双重补帧、左下角双层 OSD 叠层、部分分辨率重影鬼影以及 `60~104ms` 周期性卡顿。
 - **抖音直播（`LivePlayActivity`）**：
@@ -9,6 +9,8 @@
   - **双屏 / 分屏 / 连麦直播间护栏**：单主视频互斥机制，防止“上游戏 + 下主播”或双人连麦时双路抢占单通道补帧引擎导致的 `75ms` 交替冻结卡顿，主画面独占 120fps 补帧、副画面原生流畅渲染。
 - **官方 B 站（`tv.danmaku.bili` & `tv.danmaku.bili:ijkservice`）**：
   - 旁路 B 站 `libchronos.so` 弹幕渲染引擎与 `:ijkservice` 离屏 `SurfaceTexture`，**保留非视频页面与弹幕 185Hz（原生高刷）满帧流畅**，同时让视频主体稳定补帧至 **120fps**。
+- **官方 Telegram（`org.telegram.messenger`）**：
+  - 接管全屏播放器（`PhotoViewer`）从离屏 dummy `SurfaceTexture` 动态 `setSurface` 切换到 `SurfaceView` 的 `MediaCodec` 硬解流，通过 **CFI 安全的自适应轮询 `AImageReader` → `EGLImage` → `GLES OES` → `eglSwapBuffers`** 送入 `lybfghook`，**仅全屏视频稳定补帧至 120fps**，聊天列表、控制栏与进度条保持原生 **185Hz** 且零干扰。
 
 ---
 
@@ -23,13 +25,13 @@ flowchart TD
     C -->|"屏幕主视频 Surface (HW_COMPOSER)<br/>单主视频互斥护栏"| E["进入 lybfghook 光流补帧<br/>(稳跑 120fps)"]
     C -->|"双屏/连麦并发副画面"| D
 
-    A -->|"仅抖音进程"| F["LiveBridge: MediaCodec 直出桥<br/>(AImageReader -> EGLImage OES)"]
+    A -->|"抖音 / Telegram"| F["LiveBridge: MediaCodec 直出/迟到接入桥<br/>(CFI 安全轮询 AImageReader -> EGLImage OES)"]
     A -->|"仅抖音进程"| G["SwBridge: ByteVC2/CPU 软解桥<br/>(ANativeWindow_lock -> 三缓冲 GL2D)"]
     F -->|"eglSwapBuffers"| C
     G -->|"eglSwapBuffers"| C
 ```
 
-- **精准作用域**：仅在 `com.ss.android.ugc.aweme`、`tv.danmaku.bili`、`tv.danmaku.bili:ijkservice` 中激活，其他应用与系统服务零注入、零影响。
+- **精准作用域**：仅在 `com.ss.android.ugc.aweme`、`tv.danmaku.bili`、`tv.danmaku.bili:ijkservice`、`org.telegram.messenger` 中激活，其他应用与系统服务零注入、零影响。
 - **零外部库依赖**：`-nostdlib++` 编译，动态依赖仅 `liblog.so` / `libdl.so` / `libm.so` / `libc.so`，所有 NDK / EGL / GLES2 API 运行期动态解析。
 
 ---
@@ -48,7 +50,7 @@ flowchart TD
 ## 安装与配置（傻瓜式步骤）
 
 ### 第一步：刷入模块
-1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.2.0.zip`。
+1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.3.0.zip`。
 2. 打开 **Magisk / KernelSU / APatch** →「模块」→「从本地安装」，选择下载的 zip 刷入。
 3. **重启手机**一次使 Zygisk 模块生效。
 
@@ -67,6 +69,12 @@ flowchart TD
    - **Game Lib**：**必须选择 `(GL) libchronos.so`**（切勿保持默认 `Vulkan`，否则 `lybfghook` 不会挂钩 `libEGL.so`；本模块会自动把 `libchronos.so` 弹幕分流回原生 185Hz，同时让视频走 120fps 补帧）
    - **Mode**：`GPU (Recommended)`
    - **Refining Mode**：`Disabled`
+3. **Telegram（`org.telegram.messenger`）**：
+   - **开启帧生成**：勾选
+   - **Game Lib**：`(GL) libEGL.so`
+   - **Mode**：`GPU (Recommended)`
+   - **Refining Mode**：`Disabled`
+   - **帧率参考**：`fpslimit=30`、`fgcount=3`（30fps → 120fps）
 
 ---
 
@@ -82,8 +90,11 @@ su -c "touch /data/local/tmp/lybfg_live.off"
 # 3. 仅停用抖音 ByteVC2 CPU 软解桥（保留硬解直播桥）
 su -c "touch /data/local/tmp/lybfg_sw.off"
 
+# 4. 仅停用 Telegram 补帧适配
+su -c "touch /data/local/tmp/lybfg_tg.off"
+
 # 恢复全部功能
-su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off"
+su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off /data/local/tmp/lybfg_tg.off"
 
 # 查看模块实时工作日志
 su -c "logcat -d -b all | grep LybFgFix | tail -n 40"
