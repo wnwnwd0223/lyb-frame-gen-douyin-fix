@@ -1,6 +1,6 @@
 # LYB FG Video Guard (`lybfg_douyin_fix`)
 
-配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.3.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）+ 官方 Telegram（全屏视频）**，解决视频补帧场景下的核心痛点：
+配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.4.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）+ 官方 Telegram（全屏视频）+ 自定义动态包名**，并自带 **KernelSU 极简 WebUI** 与 **智能省电轮询**，解决视频补帧场景下的核心痛点：
 
 - **抖音短视频（`com.ss.android.ugc.aweme`）**：消除离屏 `SurfaceTexture` 引发的双重补帧、左下角双层 OSD 叠层、部分分辨率重影鬼影以及 `60~104ms` 周期性卡顿。
 - **抖音直播（`LivePlayActivity`）**：
@@ -11,6 +11,10 @@
   - 旁路 B 站 `libchronos.so` 弹幕渲染引擎与 `:ijkservice` 离屏 `SurfaceTexture`，**保留非视频页面与弹幕 185Hz（原生高刷）满帧流畅**，同时让视频主体稳定补帧至 **120fps**。
 - **官方 Telegram（`org.telegram.messenger`）**：
   - 接管全屏播放器（`PhotoViewer`）从离屏 dummy `SurfaceTexture` 动态 `setSurface` 切换到 `SurfaceView` 的 `MediaCodec` 硬解流，通过 **CFI 安全的自适应轮询 `AImageReader` → `EGLImage` → `GLES OES` → `eglSwapBuffers`** 送入 `lybfghook`，**仅全屏视频稳定补帧至 120fps**，聊天列表、控制栏与进度条保持原生 **185Hz** 且零干扰。
+- **动态包名配置 + 智能省电轮询 + KernelSU WebUI（v1.4.0 新增）**：
+  - **智能省电轮询**：`LiveBridge` 按视频帧间隔（EMA）动态休眠约 `55%` 周期（暂停 >2s 自动退避到 `80ms`），有效减少一半以上无效 CPU 唤醒；
+  - **动态包名（`packages.txt`）**：通过官方 **Zygisk Companion** 读取 `/data/adb/lybfg_douyin_fix/packages.txt`（兼容 Android 17 SELinux），**加/改/关自定义 App 规则无需改代码重编译、无需重启手机**，强停重开对应 App 即生效；
+  - **KernelSU 极简 WebUI**：模块卡片点击「WebUI」即可切换 5 个独立开关、可视化编辑保存 `packages.txt`、一键查看最近 `LybFgFix` 日志（自动适配深浅色模式）。
 
 ---
 
@@ -31,7 +35,7 @@ flowchart TD
     G -->|"eglSwapBuffers"| C
 ```
 
-- **精准作用域**：仅在 `com.ss.android.ugc.aweme`、`tv.danmaku.bili`、`tv.danmaku.bili:ijkservice`、`org.telegram.messenger` 中激活，其他应用与系统服务零注入、零影响。
+- **精准作用域**：内置支持 `com.ss.android.ugc.aweme`、`tv.danmaku.bili`、`tv.danmaku.bili:ijkservice`、`org.telegram.messenger`，并可通过 `/data/adb/lybfg_douyin_fix/packages.txt` 按需扩展或覆写，其他应用与系统服务零干扰。
 - **零外部库依赖**：`-nostdlib++` 编译，动态依赖仅 `liblog.so` / `libdl.so` / `libm.so` / `libc.so`，所有 NDK / EGL / GLES2 API 运行期动态解析。
 
 ---
@@ -50,7 +54,7 @@ flowchart TD
 ## 安装与配置（傻瓜式步骤）
 
 ### 第一步：刷入模块
-1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.3.0.zip`。
+1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.4.0.zip`。
 2. 打开 **Magisk / KernelSU / APatch** →「模块」→「从本地安装」，选择下载的 zip 刷入。
 3. **重启手机**一次使 Zygisk 模块生效。
 
@@ -93,8 +97,11 @@ su -c "touch /data/local/tmp/lybfg_sw.off"
 # 4. 仅停用 Telegram 补帧适配
 su -c "touch /data/local/tmp/lybfg_tg.off"
 
+# 5. 仅停用 packages.txt 中的自定义动态包名规则
+su -c "touch /data/local/tmp/lybfg_dyn.off"
+
 # 恢复全部功能
-su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off /data/local/tmp/lybfg_tg.off"
+su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off /data/local/tmp/lybfg_tg.off /data/local/tmp/lybfg_dyn.off"
 
 # 查看模块实时工作日志
 su -c "logcat -d -b all | grep LybFgFix | tail -n 40"

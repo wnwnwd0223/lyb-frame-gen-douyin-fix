@@ -1,0 +1,25 @@
+# LYB FG Video Guard — 动态包名配置（/data/adb/lybfg_douyin_fix/packages.txt）
+#
+# 说明：
+# - 修改保存后无需重启手机，强停/重开对应 App 即刻生效。
+# - 本文件仅在 Zygote 孵化新 App 时读取（需确保文件可读，权限 0644）。
+# - 仍需先在 LYB FrameGen App UI 中开启该 App 补帧并选好对应 GL 库。
+#
+# 每行格式：<包名> [选项，逗号分隔]
+# 可用选项：
+#   egl    仅开启 EGL 离屏/小窗过滤 + 单主视频互斥护栏（不填选项时默认）
+#   live   开启 MediaCodec 硬解直出零拷贝桥（含 egl）
+#   late   开启 setSurface 迟到接入（ExoPlayer/Media3 播放器常用，含 egl,live）
+#   sw     开启 CPU 软解 ANativeWindow_lock 三缓冲桥（含 egl）
+#   off    显式关闭某个内置包名的适配规则（无需改代码）
+#
+# 内置默认规则（无需重复填写，如需覆盖或关闭可取消注释）：
+# com.ss.android.ugc.aweme       egl,live,sw
+# tv.danmaku.bili                egl
+# tv.danmaku.bili:ijkservice     egl
+# org.telegram.messenger         egl,live,late
+#
+# 新增自定义 App 示例（去掉行首 # 号即可试用）：
+# com.twitter.android            egl,live,late
+# com.xingin.xhs                 egl,live
+# com.smile.gifmaker             egl,live

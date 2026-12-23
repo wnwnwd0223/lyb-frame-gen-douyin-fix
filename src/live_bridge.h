@@ -334,12 +334,14 @@ static bool query_anw_int(void *win, int what, int *out) {
 
 static bool g_allow_late_setsurf_bridge = false;
 static bool g_check_tg_off = false;
+static bool g_check_dyn_off = false;
 
 static bool is_live_bridge_enabled() {
     struct stat st;
     if (stat("/data/local/tmp/lybfg_fix.off", &st) == 0) return false;
     if (stat("/data/local/tmp/lybfg_live.off", &st) == 0) return false;
     if (g_check_tg_off && stat("/data/local/tmp/lybfg_tg.off", &st) == 0) return false;
+    if (g_check_dyn_off && stat("/data/local/tmp/lybfg_dyn.off", &st) == 0) return false;
     return true;
 }
 
@@ -368,11 +370,16 @@ struct Bridge {
     ANativeWindow *pending_win = nullptr;
     bool surface_changed = false;
     bool stop_flag = false;
-    int pending_frames = 0;
     uint64_t rendered_frames = 0;
     bool thread_started = false;
     pthread_t gl_tid{};
 };
+
+static uint64_t mono_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static void wait_cond_ms(pthread_cond_t *cond, pthread_mutex_t *lock, long ms) {
     struct timespec ts{};
@@ -488,19 +495,47 @@ static void *bridge_gl_thread(void *arg) {
 
     int last_geom_w = 0, last_geom_h = 0;
     int idle_polls = 0;
+    uint64_t last_frame_ms = 0;
+    float ema_interval_ms = 0.0f;
+    uint64_t total_empty_polls = 0;
+    uint64_t stat_frames_base = 0;
     LB_LOGI("LiveBridge: GL worker ready codec=%p win=%p surf=%p", b->codec, cur_win, surf);
 
-    // Poll-based frame acquisition (avoids AImageReader_setImageListener cross-DSO
-    // callback which crashes Android 17 libmediandk's __cfi_slowpath on Zygisk mmap)
+    // Smart adaptive poll loop (immune to Android 17 libmediandk __cfi_slowpath crash):
+    // - After a frame arrives, sleep ~55% of the estimated frame interval (clamped 4..20ms)
+    //   so wakeups drop ~50% while keeping capture latency ~1.5ms.
+    // - When paused/buffering (>250ms / >2s idle), back off to 16ms / 80ms to save power.
     while (true) {
-        pthread_mutex_lock(&b->lock);
-        if (!b->stop_flag && !b->surface_changed) {
-            if (surf == kNoSurface) {
-                wait_cond_ms(&b->cond, &b->lock, 8);
-            } else if (idle_polls > 0) {
-                long wait_ms = (idle_polls > 40) ? 8 : 3;
-                wait_cond_ms(&b->cond, &b->lock, wait_ms);
+        uint64_t loop_now = mono_ms();
+        long wait_ms = 0;
+        if (surf == kNoSurface) {
+            wait_ms = 20;
+        } else if (idle_polls == 0) {
+            if (last_frame_ms > 0 && ema_interval_ms >= 14.0f && b->rendered_frames >= 5) {
+                uint64_t since = (loop_now >= last_frame_ms) ? (loop_now - last_frame_ms) : 0;
+                long target = (long)(ema_interval_ms * 0.55f);
+                if (target > 20) target = 20;
+                if (target < 4) target = 4;
+                if ((long)since < target) {
+                    wait_ms = target - (long)since;
+                }
             }
+        } else {
+            uint64_t idle_ms = (last_frame_ms > 0 && loop_now >= last_frame_ms)
+                ? (loop_now - last_frame_ms)
+                : (uint64_t)idle_polls * 4ULL;
+            if (idle_ms > 2000ULL) {
+                wait_ms = 80;
+            } else if (idle_ms > 250ULL) {
+                wait_ms = 16;
+            } else {
+                wait_ms = 3;
+            }
+        }
+
+        pthread_mutex_lock(&b->lock);
+        if (!b->stop_flag && !b->surface_changed && wait_ms > 0) {
+            wait_cond_ms(&b->cond, &b->lock, wait_ms);
         }
         bool do_stop = b->stop_flag;
         bool do_swap_win = b->surface_changed;
@@ -552,9 +587,20 @@ static void *bridge_gl_thread(void *arg) {
         }
         if (rc != 0 || !img) {
             if (acq_fence >= 0) close(acq_fence);
-            if (idle_polls < 1000) idle_polls++;
+            if (idle_polls < 10000) idle_polls++;
+            total_empty_polls++;
             continue;
         }
+        uint64_t got_ms = mono_ms();
+        if (last_frame_ms > 0 && got_ms >= last_frame_ms) {
+            uint64_t dt = got_ms - last_frame_ms;
+            if (dt >= 8 && dt <= 120) {
+                ema_interval_ms = (ema_interval_ms < 1.0f)
+                    ? (float)dt
+                    : (ema_interval_ms * 0.75f + (float)dt * 0.25f);
+            }
+        }
+        last_frame_ms = got_ms;
         idle_polls = 0;
 
         // Wait for decoder fence before GPU samples AHardwareBuffer
@@ -676,8 +722,15 @@ static void *bridge_gl_thread(void *arg) {
 
         b->rendered_frames++;
         if (b->rendered_frames == 1 || b->rendered_frames == 60) {
-            LB_LOGI("LiveBridge: RENDER#%llu codec=%p out=%dx%d crop=%dx%d ok=%u",
-                    (unsigned long long)b->rendered_frames, b->codec, sw, sh, cw, ch, ok);
+            LB_LOGI("LiveBridge: RENDER#%llu codec=%p out=%dx%d crop=%dx%d ok=%u ema=%.1fms",
+                    (unsigned long long)b->rendered_frames, b->codec, sw, sh, cw, ch, ok, ema_interval_ms);
+        } else if (b->rendered_frames - stat_frames_base >= 300) {
+            uint64_t df = b->rendered_frames - stat_frames_base;
+            float avg_empty = (float)total_empty_polls / (float)df;
+            LB_LOGI("LiveBridge: PACING codec=%p frames=%llu ema=%.1fms empty_polls/frame=%.2f",
+                    b->codec, (unsigned long long)b->rendered_frames, ema_interval_ms, avg_empty);
+            stat_frames_base = b->rendered_frames;
+            total_empty_polls = 0;
         }
         if (!ok) {
             LB_LOGE("LiveBridge: eglSwapBuffers failed on frame %llu, detaching surface",
