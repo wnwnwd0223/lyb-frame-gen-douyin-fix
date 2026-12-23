@@ -58,6 +58,14 @@ struct AppSpecializeArgs {
 struct ApiTable {
     void *impl;
     bool (*registerModule)(ApiTable *table, struct module_abi *module);
+    void (*hookJniNativeMethods)(JNIEnv *, const char *, JNINativeMethod *, int);
+    void (*pltHookRegister)(dev_t, ino_t, const char *, void *, void **);
+    bool (*exemptFd)(int);
+    bool (*pltHookCommit)();
+    int  (*connectCompanion)(void *impl);
+    void (*setOption)(void *impl, int);
+    int  (*getModuleDir)(void *impl);
+    uint32_t (*getFlags)(void *impl);
 };
 
 struct module_abi {
@@ -75,10 +83,23 @@ enum TargetApp {
     APP_BILI_MAIN = 2,
     APP_BILI_IJK = 3,
     APP_TELEGRAM = 4,
+    APP_DYNAMIC = 5,
+};
+
+enum AppFlags : uint32_t {
+    FLAG_NONE = 0,
+    FLAG_EGL  = 1u << 0,
+    FLAG_LIVE = 1u << 1,
+    FLAG_LATE = 1u << 2,
+    FLAG_SW   = 1u << 3,
+    FLAG_OFF  = 1u << 4,
 };
 
 static JNIEnv *g_env = nullptr;
+static ApiTable *g_table = nullptr;
 static TargetApp g_target_app = APP_NONE;
+static uint32_t g_app_flags = FLAG_NONE;
+static char g_pkg_name[128] = {0};
 
 static inline bool is_bili_app() {
     return g_target_app == APP_BILI_MAIN || g_target_app == APP_BILI_IJK;
@@ -155,6 +176,9 @@ static int read_mode() {
     }
     if (g_target_app == APP_TELEGRAM && stat("/data/local/tmp/lybfg_tg.off", &st) == 0) {
         return -1; // Telegram-specific kill switch
+    }
+    if (g_target_app == APP_DYNAMIC && stat("/data/local/tmp/lybfg_dyn.off", &st) == 0) {
+        return -1; // Dynamic packages kill switch
     }
     int fd = open("/data/local/tmp/lybfg_fix.mode", O_RDONLY);
     if (fd < 0) return 1; // default mode=1: bypass offscreen (!HW_COMPOSER) and small surfaces
@@ -572,7 +596,8 @@ static bool hijack_lyb_slot(void *fn_addr, void *router_fn, void **out_lyb_targe
 }
 
 static void *monitor_thread(void *) {
-    LOGI("monitor_thread started in pid=%d", getpid());
+    LOGI("monitor_thread started in pid=%d pkg=%s app=%d flags=0x%x",
+         getpid(), g_pkg_name, (int)g_target_app, g_app_flags);
 
     void *libegl = nullptr;
     for (int i = 0; i < 100 && !libegl; i++) {
@@ -629,19 +654,14 @@ static void *monitor_thread(void *) {
         h_swap    = hijack_lyb_slot(p_swap,    (void *)route_swap_buffers,          (void **)&g_lyb_swap,         "eglSwapBuffers");
 
         if (h_create && h_destroy && h_makecur && h_swap) {
-            if (g_target_app == APP_DOUYIN) {
-                if (!live_hooks_installed) {
-                    live_hooks_installed = live_bridge::install_hooks();
-                }
-                if (!sw_hooks_installed) {
-                    sw_hooks_installed = sw_bridge::install_hooks();
-                }
-            } else if (g_target_app == APP_TELEGRAM) {
-                if (!live_hooks_installed) {
-                    live_bridge::g_allow_late_setsurf_bridge = true;
-                    live_bridge::g_check_tg_off = true;
-                    live_hooks_installed = live_bridge::install_hooks();
-                }
+            if ((g_app_flags & FLAG_LIVE) != 0 && !live_hooks_installed) {
+                live_bridge::g_allow_late_setsurf_bridge = (g_app_flags & FLAG_LATE) != 0;
+                live_bridge::g_check_tg_off = (g_target_app == APP_TELEGRAM);
+                live_bridge::g_check_dyn_off = (g_target_app == APP_DYNAMIC);
+                live_hooks_installed = live_bridge::install_hooks();
+            }
+            if ((g_app_flags & FLAG_SW) != 0 && !sw_hooks_installed) {
+                sw_hooks_installed = sw_bridge::install_hooks();
             }
             usleep(2000000); // re-verify every 2s in case lybfghook re-patches
         } else {
@@ -651,22 +671,161 @@ static void *monitor_thread(void *) {
     return nullptr;
 }
 
+static uint32_t parse_rule_flags(const char *opts) {
+    if (!opts || !*opts) return FLAG_EGL;
+    uint32_t flags = FLAG_NONE;
+    char tmp[128];
+    strncpy(tmp, opts, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    char *saveptr = nullptr;
+    for (char *tok = strtok_r(tmp, ",|", &saveptr); tok; tok = strtok_r(nullptr, ",|", &saveptr)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        if (strcmp(tok, "off") == 0) return FLAG_OFF;
+        if (strcmp(tok, "egl") == 0) flags |= FLAG_EGL;
+        else if (strcmp(tok, "live") == 0) flags |= FLAG_EGL | FLAG_LIVE;
+        else if (strcmp(tok, "late") == 0) flags |= FLAG_EGL | FLAG_LIVE | FLAG_LATE;
+        else if (strcmp(tok, "sw") == 0) flags |= FLAG_EGL | FLAG_SW;
+    }
+    return flags;
+}
+
+// Read optional /data/adb/lybfg_douyin_fix/packages.txt inside preAppSpecialize (runs as root in zygote).
+// Line format: <package_name> [egl,live,late,sw|off]
+static bool lookup_dynamic_rule(const char *pkg, uint32_t *out_flags) {
+    int fd = open("/data/adb/lybfg_douyin_fix/packages.txt", O_RDONLY);
+    if (fd < 0) return false;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+
+    bool matched = false;
+    uint32_t flags = FLAG_NONE;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
+            line[--len] = '\0';
+        }
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line != '\0' && *line != '#') {
+            char *sep = line;
+            while (*sep && *sep != ' ' && *sep != '\t') sep++;
+            const char *opts = "";
+            if (*sep) {
+                *sep = '\0';
+                opts = sep + 1;
+                while (*opts == ' ' || *opts == '\t') opts++;
+            }
+            if (strcmp(line, pkg) == 0) {
+                flags = parse_rule_flags(opts);
+                matched = true;
+                break;
+            }
+        }
+        line = nl ? (nl + 1) : nullptr;
+    }
+    if (matched && out_flags) *out_flags = flags;
+    return matched;
+}
+
+static bool read_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+static bool write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+// Query /data/adb/lybfg_douyin_fix/packages.txt through the root Zygisk companion
+// (Android 17 SELinux blocks u:r:zygote:s0 from reading adb_data_file / shell_data_file directly).
+static bool query_dynamic_rule_via_companion(const char *pkg, uint32_t *out_flags) {
+    if (!g_table || !g_table->connectCompanion || !pkg) return false;
+    size_t plen = strlen(pkg);
+    if (plen == 0 || plen >= 128) return false;
+
+    int fd = g_table->connectCompanion(g_table->impl);
+    if (fd < 0) return false;
+
+    uint16_t nlen = (uint16_t)plen;
+    uint8_t matched = 0;
+    uint32_t flags = 0;
+    bool ok = write_all(fd, &nlen, sizeof(nlen)) &&
+              write_all(fd, pkg, plen) &&
+              read_all(fd, &matched, sizeof(matched)) &&
+              read_all(fd, &flags, sizeof(flags));
+    close(fd);
+    if (ok && matched && out_flags) {
+        *out_flags = flags;
+        return true;
+    }
+    return false;
+}
+
 static void on_pre_app(void *, AppSpecializeArgs *args) {
     g_target_app = APP_NONE;
+    g_app_flags = FLAG_NONE;
+    g_pkg_name[0] = '\0';
     if (!g_env || !args || !args->nice_name || !(*args->nice_name)) return;
     const char *name = g_env->GetStringUTFChars(*args->nice_name, nullptr);
     if (name) {
+        const char *src = "builtin";
         if (strcmp(name, "com.ss.android.ugc.aweme") == 0) {
             g_target_app = APP_DOUYIN;
+            g_app_flags = FLAG_EGL | FLAG_LIVE | FLAG_SW;
         } else if (strcmp(name, "tv.danmaku.bili") == 0) {
             g_target_app = APP_BILI_MAIN;
+            g_app_flags = FLAG_EGL;
         } else if (strcmp(name, "tv.danmaku.bili:ijkservice") == 0) {
             g_target_app = APP_BILI_IJK;
+            g_app_flags = FLAG_EGL;
         } else if (strcmp(name, "org.telegram.messenger") == 0) {
             g_target_app = APP_TELEGRAM;
+            g_app_flags = FLAG_EGL | FLAG_LIVE | FLAG_LATE;
         }
+
+        uint32_t dyn_flags = FLAG_NONE;
+        if (query_dynamic_rule_via_companion(name, &dyn_flags)) {
+            src = "packages.txt";
+            if ((dyn_flags & FLAG_OFF) != 0) {
+                LOGI("preAppSpecialize disabled by packages.txt: %s", name);
+                g_target_app = APP_NONE;
+                g_app_flags = FLAG_NONE;
+            } else if (dyn_flags != FLAG_NONE) {
+                if (g_target_app == APP_NONE) g_target_app = APP_DYNAMIC;
+                g_app_flags = dyn_flags;
+            }
+        }
+
         if (g_target_app != APP_NONE) {
-            LOGI("preAppSpecialize matched target: %s (app=%d)", name, (int)g_target_app);
+            strncpy(g_pkg_name, name, sizeof(g_pkg_name) - 1);
+            LOGI("preAppSpecialize matched target: %s (app=%d flags=0x%x src=%s)",
+                 name, (int)g_target_app, g_app_flags, src);
         }
         g_env->ReleaseStringUTFChars(*args->nice_name, name);
     }
@@ -693,8 +852,29 @@ static module_abi g_abi = {
     .postServerSpecialize = on_post_server,
 };
 
+extern "C" [[gnu::visibility("default")]] void zygisk_companion_entry(int client) {
+    uint16_t plen = 0;
+    char pkg[128] = {0};
+    if (!read_all(client, &plen, sizeof(plen)) || plen == 0 || plen >= sizeof(pkg)) {
+        close(client);
+        return;
+    }
+    if (!read_all(client, pkg, plen)) {
+        close(client);
+        return;
+    }
+    pkg[plen] = '\0';
+
+    uint32_t flags = FLAG_NONE;
+    uint8_t matched = lookup_dynamic_rule(pkg, &flags) ? 1 : 0;
+    write_all(client, &matched, sizeof(matched));
+    write_all(client, &flags, sizeof(flags));
+    close(client);
+}
+
 extern "C" [[gnu::visibility("default")]] void zygisk_module_entry(ApiTable *table, JNIEnv *env) {
     g_env = env;
+    g_table = table;
     if (!table || !table->registerModule) return;
     g_abi.impl = table;
     table->registerModule(table, &g_abi);
