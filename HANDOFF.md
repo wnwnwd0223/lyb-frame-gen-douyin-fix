@@ -239,7 +239,10 @@ F:\AI\Projects\Frame gen Fix\
 
 ## 7. 后续可推进方向（Backlog）
 
-1. **适配更多视频 / 直播 App**（如小红书、快手、腾讯视频、爱奇艺、虎牙/斗鱼等）：
+1. **WebUI 可视化 App 选择器（下次更新优先做！）**：
+   - 在 `module/webroot/index.html` 中优化 `packages.txt` 动态包名添加体验：**自动扫描手机已安装第三方 App，展示真实应用图标、原始应用名和包名**（支持搜索筛选、点选勾选/切换 `egl` / `live` / `late` / `sw` / `off` 规则并一键保存写入 `/data/adb/lybfg_douyin_fix/packages.txt`）。
+   - 实现思路：优先使用 KernelSU WebUI 原生 API（`listPackages` / `getPackagesInfo` / `ksu://icon/<pkg>` 图标加载，如当前 KSU 版本不支持再走 shell `pm list packages -3` + 图标提取兜底），免安装独立 App。
+2. **适配更多视频 / 直播 App**（如小红书、快手、腾讯视频、爱奇艺、虎牙/斗鱼等）：
    - 先用纯观测调查（查 LYB 配置是否挂钩了 `libEGL.so`、查 `dumpsys SurfaceFlinger` 图层格式是 `RGBA_8888_UBWC` 还是 `VENUS_UBWC` 还是 `RGBX_8888`、查有没有离屏 Surface / 弹幕引擎 / 副屏冲突），再从 `main` 开 `feat/<app>-support` 分支开发。
 2. **跨机型 / 跨 Android 版本通用加固（适合对外公开发布）**：
    - 在 `build_orig_trampoline` 和 `install_inline_hook` 拷贝前 16 字节前，做 ARM64 指令检查（检测是否含 `adr`/`adrp`/`b`/`bl`/`cbz`/`ldr literal` 等 PC 相对指令，发现则安全回退不崩溃）；
