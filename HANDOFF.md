@@ -1,7 +1,7 @@
-# LYB FG Video Guard (`lybfg_douyin_fix`) — 完整交接文档（Agent Handoff v1.2.0）
+# LYB FG Video Guard (`lybfg_douyin_fix`) — 完整交接文档（Agent Handoff v1.3.0）
 
-> **当前状态**：**`v1.2.0`** 已完成开发、真机实测验证，并已合并回 `main`、推送至 GitHub（含 Release zip：[v1.2.0](https://github.com/wnwnwd0223/lyb-frame-gen-douyin-fix/releases/tag/v1.2.0)）。  
-> **覆盖能力**：抖音短视频防双重补帧/叠层 + 官方 B 站（非视频/弹幕 185Hz + 视频 120fps）+ 抖音直播全路径（硬解 `MediaCodec` + ByteVC2/ByteVC1 CPU 软解 + 双屏/连麦防互卡）。  
+> **当前状态**：**`v1.3.0`** 已完成开发、真机实测验证，并已合并回 `main`、推送至 GitHub（tag `v1.3.0`）。  
+> **覆盖能力**：抖音短视频防双重补帧/叠层 + 官方 B 站（非视频/弹幕 185Hz + 视频 120fps）+ 抖音直播全路径（硬解 `MediaCodec` + ByteVC2/ByteVC1 CPU 软解 + 双屏/连麦防互卡）+ **官方 Telegram 全屏视频（`setSurface` 迟到接入 + CFI 安全轮询 `AImageReader`，120fps，聊天/控制栏 185Hz）**。  
 > **交接目标**：让新会话的 Agent 在 **0 重复踩坑** 的前提下，3 分钟内完整接手项目、遵守用户偏好与安全底线，并直接推进下一阶段功能（新 App 适配或跨机型通用加固）。
 
 ---
@@ -28,8 +28,8 @@
 | 项目根目录 | `F:\AI\Projects\Frame gen Fix` |
 | 模块包输出目录 | `F:\AI\Projects\Frame gen Fix\Releases\`（所有历史与新版模块 `.zip` 统一归档在此） |
 | GitHub 仓库 | `https://github.com/wnwnwd0223/lyb-frame-gen-douyin-fix` |
-| 当前分支与版本 | `main`（已合并 `feat/bilibili-support` 与 `feat/douyin-live`，tag `v1.2.0`，`versionCode=130`） |
-| 手机端模块状态 | 已通过 `ksud module install` 预刷 `v1.2.0` 至 `/data/adb/modules_update/lybfg_douyin_fix/`（`arm64-v8a.so` 39736B，与运行中 active `39912B` 不同，下次重启自动切换生效） |
+| 当前分支与版本 | `main`（已合并 `feat/bilibili-support`、`feat/douyin-live`、`feat/telegram-support`，tag `v1.3.0`，`versionCode=140`） |
+| 手机端模块状态 | 当前运行 `v1.3.0-beta.2`（与 `v1.3.0` 代码完全一致，已真机验过 Telegram 120.5fps），已预刷正式版 `v1.3.0` 至 `/data/adb/modules_update/lybfg_douyin_fix/` 下次重启无感同步版本号 |
 | 测试设备 | `ee71926` / 红米 K100 Pro Max（`M098FE` / `songyuan`，SoC `SM8850` / `canoe`，`arm64-v8a`），Android 17 (SDK 37)，HyperOS `OS4.0.9.0.XGNCNXM`，屏幕 `1200x2608`（支持 `60/90/120/144/165/185 Hz`） |
 | Root / Zygisk | KernelSU (`32680`) + Zygisk Next `1.5.2 (864-a4a72ce-release)` + Hybrid Mount `6.2.6` (`602006999`) |
 | 宿主补帧模块 | `lybfghook` `v0.6.4300_public`（`fgappver=7`, `vulkan=2`；`/data/adb/modules/lybfghook/zygisk/arm64-v8a.so`），配套 App `com.lybxlpsv.framegen` `0.5.55` (`versionCode=8`) |
@@ -39,7 +39,7 @@
 | 手机备份路径 | `/data/local/tmp/lyb_bak_20261025/`、`/data/local/tmp/lyb_diag_backup_20261212/`、`/data/local/tmp/lyb_bili_backup_20261222/` |
 | LYB 配置文件 | `/data/data/com.lybxlpsv.framegen/files/cfg/30d8f6f4fe22b1e8ee0ef883669d35aeb12978fb4a50a8ce606a6986c9520eb3`（**严禁泄露/覆盖第 1 行 `key;`**） |
 
-### 1.1 实机配置备份快照（采集时间：2026-12-22）
+### 1.1 实机配置备份快照（更新于：2026-12-23）
 
 > 以后更新 App、模块或重装后如果忘记原配置，直接对照这里在 **LYB FrameGen App UI / RRS WebUI** 里恢复即可（注意：LYB 配置不要用 shell 直接覆盖，请在 App UI 里改完点保存）。
 
@@ -49,6 +49,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 抖音 | `com.ss.android.ugc.aweme` | `41.0.0` | `410001` | `2026-12-08 16:58:37` |
 | 哔哩哔哩（官方） | `tv.danmaku.bili` | `7.14.1` | `7141100` | `2026-10-22 11:59:41` |
+| Telegram（官方） | `org.telegram.messenger` | `13.4.6` | `74211` | — |
 | LYB FrameGen App | `com.lybxlpsv.framegen` | `0.5.55` | `8` | `2026-11-08 20:28:36` |
 | MX Player Pro | `com.mxtech.videoplayer.pro` | `3.2.1` | `2001003531` | — |
 | PureBilibili（备用/对照） | `com.android.purebilibili` | `0.12.8` | `660` | — |
@@ -57,17 +58,17 @@
 ```text
 key;<REDACTED>
 global;screenrefresh=120.0
-com.mxtech.videoplayer.pro;method=0;debugui=1;a640q=10;a640b=7;framepace=-1000;vk_flight=3;libname=libmxvp.so;fgcount=-1
-com.ss.android.ugc.aweme;method=3;a640c=0;framepace=4;libname=libttmplayer.so;fgcount=3;fpslimit=30
-tv.danmaku.bili;method=3;debugui=13;a640c=0;libname=libchronos.so;fgcount=3;fpslimit=30
+com.ss.android.ugc.aweme;method=3;a640q=10;a640b=7;a640c=0;framepace=4;libname=libttmplayer.so;fgcount=3;fpslimit=30
+tv.danmaku.bili;method=3;a640c=0;libname=libchronos.so;fgcount=3;fpslimit=30
 com.android.purebilibili;method=3;debugui=13;libname=Vulkan;fgcount=-1
+org.telegram.messenger;method=3;debugui=13;a640q=10;a640b=7;libname=libEGL.so;fgcount=3;fpslimit=30
 ```
 
 **关键参数备忘（对照 LYB App UI 恢复）：**
 - **全局**：`screenrefresh=120.0`
-- **抖音 (`com.ss.android.ugc.aweme`)**：`method=3`、`a640c=0`、`framepace=4`、Game Lib = `libttmplayer.so`、`fgcount=3`、`fpslimit=30`、**OSD 关闭**（无 `debugui` 字段，用户刻意偏好）
-- **官方 B 站 (`tv.danmaku.bili`)**：`method=3`、`debugui=13`、`a640c=0`、Game Lib = **`(GL) libchronos.so`**（切勿选回 Vulkan）、`fgcount=3`、`fpslimit=30`
-- **MX Player Pro (`com.mxtech.videoplayer.pro`)**：`method=0`、`debugui=1`、`a640q=10`、`a640b=7`、`framepace=-1000`、`vk_flight=3`、`libname=libmxvp.so`、`fgcount=-1`
+- **抖音 (`com.ss.android.ugc.aweme`)**：`method=3`、`a640q=10`、`a640b=7`、`a640c=0`、`framepace=4`、Game Lib = `libttmplayer.so`、`fgcount=3`、`fpslimit=30`、**OSD 关闭**（无 `debugui` 字段，用户刻意偏好）
+- **官方 B 站 (`tv.danmaku.bili`)**：`method=3`、`a640c=0`、Game Lib = **`(GL) libchronos.so`**（切勿选回 Vulkan）、`fgcount=3`、`fpslimit=30`、OSD 关闭
+- **官方 Telegram (`org.telegram.messenger`)**：`method=3`、`debugui=13`、`a640q=10`、`a640b=7`、Game Lib = **`(GL) libEGL.so`**、`fgcount=3`、`fpslimit=30`
 - **PureBilibili (`com.android.purebilibili`)**：`method=3`、`debugui=13`、`libname=Vulkan`、`fgcount=-1`
 - **自定义预设**：`24 -> 144;fpslimit=24;fgcount=5`（其余预设名：`preset_30_120`、`preset_auto_uncapped_full`；语言：`simplified_cn`）
 
@@ -120,10 +121,10 @@ F:\AI\Projects\Frame gen Fix\
 ├── verify_douyin.sh           # 抖音连刷帧率与日志验收脚本
 ├── src/
 │   ├── main.cpp               # Zygisk API v4 入口 + libEGL.so 4 槽位路由 + 离屏/弹幕过滤 + 单主视频互斥护栏
-│   ├── live_bridge.h          # 抖音硬解直播零拷贝桥（MediaCodec -> AImageReader -> EGLImage -> GLES OES -> eglSwapBuffers）
+│   ├── live_bridge.h          # 硬解 MediaCodec 零拷贝桥（抖音直播 + Telegram 迟到接入；CFI 安全轮询 AImageReader -> EGLImage OES -> eglSwapBuffers）
 │   └── sw_bridge.h            # 抖音软解直播三缓冲桥（ANativeWindow_lock/unlockAndPost -> GL2D Texture -> eglSwapBuffers）
 └── module/
-    ├── module.prop            # 模块元信息（id=lybfg_douyin_fix，version=v1.2.0，versionCode=130）
+    ├── module.prop            # 模块元信息（id=lybfg_douyin_fix，version=v1.3.0，versionCode=140）
     ├── customize.sh           # 标准 Magisk / KernelSU / APatch 安装脚本
     ├── META-INF/...           # 标准刷机包脚本
     └── zygisk/arm64-v8a.so    # 编译产物（.gitignore 忽略，仅发 Releases）
@@ -156,6 +157,12 @@ F:\AI\Projects\Frame gen Fix\
    - **根因**：例如“上游戏（`1280x1206 fmt=2`）+ 下主播（`1200x675 fmt=4`）”在同一渲染线程里交替对两个真屏幕 `SurfaceView` 调 `eglSwapBuffers`，双双进入单通道的 `lybfghook` 导致每帧互相阻塞 **~75ms** 交替抽搐卡顿且光流互相污染。
    - **解法**：在 `route_swap_buffers` 加入单主视频动态互斥护栏：同一 350ms 活跃窗口内只允许 1 个主画面进入 `lybfghook`（优先级：`fmt != 4` 高于 `fmt == 4`，同级时面积显著大者胜出），副画面自动动态旁路至原版 `eglSwapBuffers` 原生流畅播放；切房间或旧窗口销毁/停更 >350ms 后无缝交接，且单画面永不误伤。
 
+### 3.4 官方 Telegram（`org.telegram.messenger`，v1.3.0）
+- **根因**：Telegram 13.4.6 主窗口 UI 走 `Skia (Vulkan)`，而全屏播放器 `PhotoViewer` 使用 `ExoPlayer` + `MediaCodec`（`c2.qti.av1.decoder` / `c2.qti.avc.decoder`），**先用离屏 dummy `SurfaceTexture`（`1x1 usage=0x100`）调 `configure`，约 50~180ms 后再调 `setOutputSurface`（C++ 层即 `MediaCodec::setSurface`）切换到原生 `SurfaceView`（`1200x2608 usage=0x900`）直出 SurfaceFlinger**，全程不经过 `eglSwapBuffers`，所以 LYB 配 `libname=libEGL.so` 完全收不到帧。
+- **解法**：**无需任何 LSPosed 插件**，直接在 `src/main.cpp` 匹配 `APP_TELEGRAM`，并在 `src/live_bridge.h` 的 `hook_mc_set_surface` 增加 `g_allow_late_setsurf_bridge` 迟到接入逻辑（当 `configure` 未建桥、但 `setSurface` 切换到 `HW_COMPOSER` 屏幕 `SurfaceView` 时热切创建 `Bridge` 并接入 `AImageReader` 代理）。
+- **Android 17 CFI 关键避坑**：Zygisk 匿名内存映射 `.so` 的函数指针被系统 `libmediandk.so`（`AImageReader::CallbackHandler::onMessageReceived`）回调时，会触发 `bionic/libdl.so __cfi_slowpath` 读取 `cfi_shadow` 崩溃（`SIGSEGV SEGV_ACCERR`）。现已**彻底移除 `AImageReader_setImageListener` 跨库回调**，改为 `bridge_gl_thread` 内自适应 `pthread_cond_timedwait` 轮询（有帧立即追平、无帧休眠 3~8ms），**抖音硬解直播 + Telegram 双双 100% 免疫 CFI 崩溃**。
+- **实测结果**：连续切换 AV1 / AVC 的 `1080x1920`、`1080x1912`、`720x1216`、`1920x1080`（含 8px 裁剪）视频全部零崩溃、零黑屏；视频层实测 **`avg=8.30ms (120.5fps)`、`>30ms=0`**（OSD 显示 `31 | 124 | 185 | GL`），屏幕保持 **185Hz**，进度条/快进提示/聊天界面完全不受补帧干扰。
+
 ---
 
 ## 4. 已验证的 Android 17 / ARM64 系统 ABI 速查表
@@ -178,7 +185,8 @@ F:\AI\Projects\Frame gen Fix\
 2. **Zygisk Next 1.5.2 必须重启手机才加载新 `.so`**：开机时 Zygisk Next 会缓存模块 `.so` 的 fd，只覆盖 `.so` 重开 App 仍会映射到旧 `(deleted)` inode。标准更新流程：`build_and_pack.ps1` → `adb push` → `ksud module install` → 征得用户同意后 `adb reboot`。
 3. **绝对禁止依赖 `libc++_shared.so`**：编译参数必须保留 `-nostdlib++`，且每次都核验 `llvm-readelf -d` 的 `NEEDED` 仅有 `liblog.so / libdl.so / libm.so / libc.so` 和导出符号 `zygisk_module_entry`。
 4. **不要在 `postAppSpecialize` 用 `/proc/self/cmdline` 判包名**：此时进程名可能未切完，必须坚持在 `preAppSpecialize` 用 `args->nice_name` 匹配。
-5. **Windows PowerShell 5.1 & ADB 命令坑**：
+5. **Zygisk 模块禁用跨 DSO 回调给开启 CFI 的系统库**：如 `libmediandk.so` 的 `AImageReader_setImageListener` 会触发 `libdl.so __cfi_slowpath` 访问 `cfi_shadow` 崩死（`SEGV_ACCERR`）；统一改用工作线程自适应轮询。
+6. **Windows PowerShell 5.1 & ADB 命令坑**：
    - Shell 是 Windows PowerShell 5.1，**不能用 `&&` / `||`**（用 `;` 并检查 `$LASTEXITCODE`）。
    - 多行 root 命令请用 `@' ... '@ | & $adb shell su` 管道，不要写 `su -c "a; b"`（`;` 会在 `su` 外裂开）。
    - 截屏请 `screencap -p /data/local/tmp/x.png` 后 `adb pull`，不要用 `exec-out > x.png`（会被 PS 5.1 转成 UTF-16LE 损坏）。
@@ -198,7 +206,7 @@ F:\AI\Projects\Frame gen Fix\
 - **刷入测试机（需随后重启生效）**：
   ```powershell
   $adb = 'C:\Android\sdk\platform-tools\adb.exe'
-  & $adb push 'F:\AI\Projects\Frame gen Fix\Releases\LYBFGVideoGuard_lybfg_douyin_fix_v1.2.0.zip' /data/local/tmp/lybfg.zip
+  & $adb push 'F:\AI\Projects\Frame gen Fix\Releases\LYBFGVideoGuard_lybfg_douyin_fix_v1.3.0.zip' /data/local/tmp/lybfg.zip
   @'
   ksud module install /data/local/tmp/lybfg.zip
   '@ | & $adb shell su
@@ -212,7 +220,8 @@ F:\AI\Projects\Frame gen Fix\
   su -c "touch /data/local/tmp/lybfg_fix.off"   # 关总模块（纯透传给 lybfghook）
   su -c "touch /data/local/tmp/lybfg_live.off"  # 仅关抖音直播桥（硬解+软解）
   su -c "touch /data/local/tmp/lybfg_sw.off"    # 仅关抖音 ByteVC2 软解桥
-  su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off" # 全部恢复
+  su -c "touch /data/local/tmp/lybfg_tg.off"    # 仅关 Telegram 补帧适配
+  su -c "rm -f /data/local/tmp/lybfg_fix.off /data/local/tmp/lybfg_live.off /data/local/tmp/lybfg_sw.off /data/local/tmp/lybfg_tg.off" # 全部恢复
   ```
 
 ---
