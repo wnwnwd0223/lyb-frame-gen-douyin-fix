@@ -23,15 +23,26 @@ Write-Host "[1/3] Compiling arm64-v8a.so..."
   $src -llog -ldl -o $outSo
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed" }
 
-Write-Host "[2/3] Verifying ELF dependencies & exported symbol..."
+Write-Host "[2/3] Verifying ELF dependencies & exported symbols..."
 $needed = (& $readelf -d $outSo) -match "NEEDED"
 $needed | ForEach-Object { Write-Host "  $_" }
 if (($needed -join "`n") -match "libc\+\+_shared") {
   throw "ERROR: libc++_shared.so dependency detected! Zygote dlopen will fail."
 }
-$exp = (& $readelf --dyn-syms $outSo) -match "zygisk_module_entry"
-if (-not $exp) { throw "ERROR: zygisk_module_entry symbol missing!" }
-Write-Host "  $exp"
+$dynSyms = (& $readelf --dyn-syms $outSo)
+$expMod = $dynSyms -match "zygisk_module_entry"
+$expCmp = $dynSyms -match "zygisk_companion_entry"
+if (-not $expMod) { throw "ERROR: zygisk_module_entry symbol missing!" }
+if (-not $expCmp) { throw "ERROR: zygisk_companion_entry symbol missing!" }
+Write-Host "  $expMod"
+Write-Host "  $expCmp"
+
+# Guard against accidentally packing screenshots/archives/backups into module zip
+$badFiles = Get-ChildItem -Recurse $mod -File | Where-Object { $_.Extension -match '^\.(png|jpg|jpeg|webp|gif|mp4|apk|zip|bak)$' }
+if ($badFiles) {
+  $names = ($badFiles | ForEach-Object { $_.FullName }) -join ", "
+  throw "ERROR: unexpected media/archive file inside module/: $names"
+}
 
 Write-Host "[3/3] Packing standard Magisk/KSU/APatch zip..."
 if (Test-Path $outZip) { Remove-Item -Force $outZip }

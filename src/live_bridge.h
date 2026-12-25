@@ -918,19 +918,21 @@ static int32_t hook_mc_configure(void *self, const void *format_sp, const void *
     }
 
     void *proxy_sp = anw_to_surface(b->proxy_win);
+    if (!attach_bridge(b)) {
+        LB_LOGE("MC_CFG bridge table full, falling back to direct surface");
+        destroy_bridge(b);
+        return g_orig_mc_configure(self, format_sp, surface_sp, crypto_sp, descrambler_sp, flags);
+    }
     int32_t rc = g_orig_mc_configure(self, format_sp, &proxy_sp, crypto_sp, descrambler_sp, flags);
     if (rc != 0) {
         LB_LOGE("MC_CFG proxy configure failed rc=%d, falling back to direct surface", rc);
+        detach_bridge(self);
         destroy_bridge(b);
         return g_orig_mc_configure(self, format_sp, surface_sp, crypto_sp, descrambler_sp, flags);
     }
 
-    if (!attach_bridge(b)) {
-        LB_LOGE("MC_CFG bridge table full!");
-    } else {
-        LB_LOGI("MC_CFG BRIDGE ACTIVE codec=%p real_win=%p -> proxy_win=%p (proxy_surf=%p)",
-                self, real_win, b->proxy_win, proxy_sp);
-    }
+    LB_LOGI("MC_CFG BRIDGE ACTIVE codec=%p real_win=%p -> proxy_win=%p (proxy_surf=%p)",
+            self, real_win, b->proxy_win, proxy_sp);
     return rc;
 }
 
@@ -1016,8 +1018,36 @@ static int32_t hook_mc_release(void *self) {
 static uint8_t *g_mc_tramp_pool = nullptr;
 static size_t g_mc_tramp_used = 0;
 
+// Detect ARM64 PC-relative instructions inside a 16-byte prologue before copying it into a trampoline.
+static bool has_pc_relative_arm64(const uint8_t insns16[16], uint32_t *out_bad_insn) {
+    for (int i = 0; i < 4; i++) {
+        uint32_t insn = 0;
+        memcpy(&insn, insns16 + i * 4, 4);
+        bool pc_rel =
+            ((insn & 0x1F000000u) == 0x10000000u) || // ADR / ADRP
+            ((insn & 0x7C000000u) == 0x14000000u) || // B / BL
+            ((insn & 0xFF000010u) == 0x54000000u) || // B.cond
+            ((insn & 0x7E000000u) == 0x34000000u) || // CBZ / CBNZ
+            ((insn & 0x7E000000u) == 0x36000000u) || // TBZ / TBNZ
+            ((insn & 0x3B000000u) == 0x18000000u);   // LDR (literal) / LDRSW / PRFM
+        if (pc_rel) {
+            if (out_bad_insn) *out_bad_insn = insn;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool install_inline_hook(void *fn_addr, void *hook_fn, void **out_orig, const char *name) {
     if (!fn_addr || !hook_fn || !out_orig) return false;
+    uint8_t orig16[16];
+    memcpy(orig16, fn_addr, 16);
+    uint32_t bad_insn = 0;
+    if (has_pc_relative_arm64(orig16, &bad_insn)) {
+        LB_LOGE("LiveBridge: refuse hooking %s @ %p (PC-relative insn 0x%08x in prologue)",
+                name, fn_addr, bad_insn);
+        return false;
+    }
     if (!g_mc_tramp_pool) {
         g_mc_tramp_pool = (uint8_t *)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1031,8 +1061,7 @@ static bool install_inline_hook(void *fn_addr, void *hook_fn, void **out_orig, c
     uint8_t *slot = g_mc_tramp_pool + g_mc_tramp_used;
     g_mc_tramp_used += 32;
 
-    // Copy original 16 bytes (verified zero PC-relative insns in libstagefright.so prologues)
-    memcpy(slot, fn_addr, 16);
+    memcpy(slot, orig16, 16);
     uint32_t insn_ldr = 0x58000050u; // ldr x16, .+8
     uint32_t insn_br  = 0xd61f0200u; // br x16
     uint64_t cont = (uint64_t)((uintptr_t)fn_addr + 16);
