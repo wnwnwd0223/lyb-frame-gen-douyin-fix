@@ -1,6 +1,6 @@
 # LYB FG Video Guard (`lybfg_douyin_fix`)
 
-配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.4.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）+ 官方 Telegram（全屏视频）+ 自定义动态包名**，并自带 **KernelSU 极简 WebUI** 与 **智能省电轮询**，解决视频补帧场景下的核心痛点：
+配合 **LYB FrameGen (`lybfghook`)** 使用的轻量级 Zygisk API v4 伴侣模块，当前版本 **`v1.5.0`**，全面适配 **抖音短视频 + 抖音直播（硬解 / ByteVC2 软解 / 双屏分屏）+ 官方 B 站（哔哩哔哩）+ 官方 Telegram（全屏视频）+ 自定义动态包名**，并自带 **KernelSU 可视化 App 选择器 WebUI** 与 **智能省电轮询**，解决视频补帧场景下的核心痛点：
 
 - **抖音短视频（`com.ss.android.ugc.aweme`）**：消除离屏 `SurfaceTexture` 引发的双重补帧、左下角双层 OSD 叠层、部分分辨率重影鬼影以及 `60~104ms` 周期性卡顿。
 - **抖音直播（`LivePlayActivity`）**：
@@ -11,10 +11,12 @@
   - 旁路 B 站 `libchronos.so` 弹幕渲染引擎与 `:ijkservice` 离屏 `SurfaceTexture`，**保留非视频页面与弹幕 185Hz（原生高刷）满帧流畅**，同时让视频主体稳定补帧至 **120fps**。
 - **官方 Telegram（`org.telegram.messenger`）**：
   - 接管全屏播放器（`PhotoViewer`）从离屏 dummy `SurfaceTexture` 动态 `setSurface` 切换到 `SurfaceView` 的 `MediaCodec` 硬解流，通过 **CFI 安全的自适应轮询 `AImageReader` → `EGLImage` → `GLES OES` → `eglSwapBuffers`** 送入 `lybfghook`，**仅全屏视频稳定补帧至 120fps**，聊天列表、控制栏与进度条保持原生 **185Hz** 且零干扰。
-- **动态包名配置 + 智能省电轮询 + KernelSU WebUI（v1.4.0 新增）**：
+- **动态包名配置 + 智能省电轮询 + KernelSU 可视化 WebUI（v1.4.0 ~ v1.5.0）**：
   - **智能省电轮询**：`LiveBridge` 按视频帧间隔（EMA）动态休眠约 `55%` 周期（暂停 >2s 自动退避到 `80ms`），有效减少一半以上无效 CPU 唤醒；
-  - **动态包名（`packages.txt`）**：通过官方 **Zygisk Companion** 读取 `/data/adb/lybfg_douyin_fix/packages.txt`（兼容 Android 17 SELinux），**加/改/关自定义 App 规则无需改代码重编译、无需重启手机**，强停重开对应 App 即生效；
-  - **KernelSU 极简 WebUI**：模块卡片点击「WebUI」即可切换 5 个独立开关、可视化编辑保存 `packages.txt`、一键查看最近 `LybFgFix` 日志（自动适配深浅色模式）。
+  - **动态包名（`packages.txt`）**：通过官方 **Zygisk Companion** 读取 `/data/adb/lybfg_douyin_fix/packages.txt`（16KB 循环读取 + 行内 `#` 注释 + 同名后写覆盖，兼容 Android 17 SELinux），**加/改/关自定义 App 规则无需改代码重编译、无需重启手机**；
+  - **KernelSU 可视化 App 选择器 WebUI**：3 标签页（**应用规则 / 开关与日志 / 原文编辑**），自动扫描手机第三方/系统应用并加载**真实图标、原始应用名、包名与版本号**，支持搜索、一键预设、非破坏性保留注释原子保存与日志筛选复制。
+- **跨机型与打包加固（v1.5.0）**：
+  - ARM64 Hook 序言新增 PC 相对指令安全检查（`ADR`/`ADRP`/`B`/`BL`/`B.cond`/`CBZ`/`TBZ`/`LDR literal`），遇到不安全序言自动拒绝并记录日志不崩溃；`MC_CFG` 表满零泄漏回退；打包自动校验双导出符号、拦截误夹带媒体文件并自动转 LF 换行。
 
 ---
 
@@ -54,7 +56,7 @@ flowchart TD
 ## 安装与配置（傻瓜式步骤）
 
 ### 第一步：刷入模块
-1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.4.0.zip`。
+1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新版 `LYBFGVideoGuard_lybfg_douyin_fix_v1.5.0.zip`。
 2. 打开 **Magisk / KernelSU / APatch** →「模块」→「从本地安装」，选择下载的 zip 刷入。
 3. **重启手机**一次使 Zygisk 模块生效。
 

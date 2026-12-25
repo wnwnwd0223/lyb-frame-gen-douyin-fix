@@ -65,16 +65,23 @@ exit 0
 '@
 [System.IO.File]::WriteAllText((Join-Path $metaDir "update-binary"), ($updateBinary -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
-# Pack with forward slashes via Python zipfile for cross-platform Android unzip safety
+# Pack with forward slashes via Python zipfile for cross-platform Android unzip safety.
+# Normalize LF for shell/prop/config text files so Windows CRLF edits never break Android sh.
 python -c @"
 import zipfile, os
 mod_dir = r'$mod'
 out_zip = r'$outZip'
+lf_exts = ('.sh', '.prop', '.txt')
 with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as z:
     for dp, _, fns in os.walk(mod_dir):
         for fn in fns:
             full = os.path.join(dp, fn)
             rel = os.path.relpath(full, mod_dir).replace('\\\\', '/')
-            z.write(full, rel)
+            if fn.endswith(lf_exts) or fn in ('update-binary', 'updater-script'):
+                with open(full, 'rb') as f:
+                    data = f.read().replace(b'\r\n', b'\n')
+                z.writestr(rel, data)
+            else:
+                z.write(full, rel)
 print('Packed:', out_zip, os.path.getsize(out_zip), 'bytes')
 "@
