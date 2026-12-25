@@ -249,7 +249,7 @@ static EGLSurface route_create_window_surface(EGLDisplay dpy, EGLConfig cfg, voi
         return g_lyb_create ? g_lyb_create(dpy, cfg, win, attribs) : g_orig_create(dpy, cfg, win, attribs);
     }
 
-    if (g_target_app == APP_DOUYIN && win) {
+    if ((g_app_flags & FLAG_SW) != 0 && win) {
         sw_bridge::detach_by_win(win);
     }
 
@@ -549,6 +549,12 @@ static void *build_orig_trampoline(void *fn_addr, const char *elf_path, uintptr_
         if (first == 0x58000051u) return nullptr;
         memcpy(orig16, fn_addr, 16);
     }
+    uint32_t bad_insn = 0;
+    if (live_bridge::has_pc_relative_arm64(orig16, &bad_insn)) {
+        LOGE("refuse trampoline for %s+0x%lx (PC-relative insn 0x%08x)",
+             elf_path, (unsigned long)off, bad_insn);
+        return nullptr;
+    }
 
     uint8_t *slot = g_tramp_pool + g_tramp_used;
     g_tramp_used += 32;
@@ -689,16 +695,26 @@ static uint32_t parse_rule_flags(const char *opts) {
     return flags;
 }
 
-// Read optional /data/adb/lybfg_douyin_fix/packages.txt inside preAppSpecialize (runs as root in zygote).
-// Line format: <package_name> [egl,live,late,sw|off]
+// Read optional /data/adb/lybfg_douyin_fix/packages.txt via Zygisk root companion.
+// Line format: <package_name> [egl,live,late,sw|off]  (# starts comment, last matching line wins)
 static bool lookup_dynamic_rule(const char *pkg, uint32_t *out_flags) {
     int fd = open("/data/adb/lybfg_douyin_fix/packages.txt", O_RDONLY);
     if (fd < 0) return false;
-    char buf[4096];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    static constexpr size_t kMaxCfgBytes = 16384;
+    char buf[kMaxCfgBytes];
+    size_t total = 0;
+    while (total < kMaxCfgBytes - 1) {
+        ssize_t n = read(fd, buf + total, kMaxCfgBytes - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
     close(fd);
-    if (n <= 0) return false;
-    buf[n] = '\0';
+    if (total == 0) return false;
+    buf[total] = '\0';
 
     bool matched = false;
     uint32_t flags = FLAG_NONE;
@@ -706,12 +722,14 @@ static bool lookup_dynamic_rule(const char *pkg, uint32_t *out_flags) {
     while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
             line[--len] = '\0';
         }
         while (*line == ' ' || *line == '\t') line++;
-        if (*line != '\0' && *line != '#') {
+        if (*line != '\0') {
             char *sep = line;
             while (*sep && *sep != ' ' && *sep != '\t') sep++;
             const char *opts = "";
@@ -721,9 +739,11 @@ static bool lookup_dynamic_rule(const char *pkg, uint32_t *out_flags) {
                 while (*opts == ' ' || *opts == '\t') opts++;
             }
             if (strcmp(line, pkg) == 0) {
-                flags = parse_rule_flags(opts);
-                matched = true;
-                break;
+                uint32_t parsed = parse_rule_flags(opts);
+                if (parsed != FLAG_NONE) {
+                    flags = parsed;
+                    matched = true;
+                }
             }
         }
         line = nl ? (nl + 1) : nullptr;

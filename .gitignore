@@ -1,5 +1,7 @@
 # Build artifacts & archives (distributed via GitHub Releases)
 *.zip
+*.apk
+bilipai-surface-bridge/
 module/zygisk/*.so
 *.o
 *.bin

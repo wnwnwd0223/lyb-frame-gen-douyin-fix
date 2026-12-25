@@ -1,8 +1,10 @@
 # LYB FG Video Guard — 动态包名配置（/data/adb/lybfg_douyin_fix/packages.txt）
 #
 # 说明：
+# - 推荐直接打开 KernelSU 模块卡片中的「WebUI」，按应用图标和名称搜索点选保存。
 # - 修改保存后无需重启手机，强停/重开对应 App 即刻生效。
-# - 本文件仅在 Zygote 孵化新 App 时读取（需确保文件可读，权限 0644）。
+# - 本文件支持行内 # 注释；同一包名重复出现时以后写的一行为准（上限 16KB）。
+# - 本文件由 Zygisk Companion 守护端代读，保持默认权限 0644 即可。
 # - 仍需先在 LYB FrameGen App UI 中开启该 App 补帧并选好对应 GL 库。
 #
 # 每行格式：<包名> [选项，逗号分隔]

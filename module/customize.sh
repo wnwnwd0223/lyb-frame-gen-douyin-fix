@@ -2,7 +2,7 @@
 # Standard Magisk / KernelSU / APatch customize.sh
 SKIPUNZIP=0
 
-ui_print "- Installing LYB FG Douyin Guard (lybfg_douyin_fix)"
+ui_print "- Installing LYB FG Video Guard (lybfg_douyin_fix)"
 if [ "$ARCH" != "arm64" ]; then
   abort "! This module requires arm64-v8a device."
 fi
